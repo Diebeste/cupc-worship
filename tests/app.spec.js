@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
@@ -293,13 +294,39 @@ test('set a song original key, relabel or transpose chords', async ({ page }) =>
 test('schedule print / share view looks like the month sheet', async ({ page }) => {
   await waitReady(page)
   await page.goto('./#/schedule/print?month=2026-11')
-  await expect(page.locator('#schedule-poster')).toBeVisible()
-  await expect(page.getByText('NOVEMBER 2026').first()).toBeVisible()
-  await expect(page.getByText('Practice: Nov 14, Sundays at 8AM')).toBeVisible()
-  await expect(page.getByText('Worship Week Nov 19-22')).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'DOMINGO MAR 29' })).toBeVisible()
+  const poster = page.locator('#schedule-poster')
+  await expect(poster).toBeVisible()
+  await expect(poster.locator('.sched-title')).toHaveText('NOVEMBER')
+  await expect(poster.getByText('LIST OF SONGS')).toBeVisible()
+  await expect(poster.getByText('Practice: Nov 14, Sundays at 8AM')).toBeVisible()
+  await expect(poster.getByText('Worship Week Nov 19-22')).toBeVisible()
+  await expect(poster.getByRole('heading', { name: 'DOMINGO MAR 29' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Share as image' })).toBeVisible()
+
+  const cards = poster.locator('.sched-card')
+  await expect(cards).toHaveCount(9)
+  const b0 = await cards.nth(0).boundingBox()
+  const b1 = await cards.nth(1).boundingBox()
+  const b2 = await cards.nth(2).boundingBox()
+  expect(b0.x).toBeLessThan(b1.x)
+  expect(b1.x).toBeLessThan(b2.x)
+
   await page.screenshot({ path: path.join(shots, '15-schedule-print.png'), fullPage: true })
+
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Share as image' }).click()
+  const download = await downloadPromise
+  expect(download.suggestedFilename()).toBe('cupc-schedule-2026-11.png')
+  const dlPath = await download.path()
+  const png = fs.readFileSync(dlPath)
+  expect(png.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  const pngWidth = png.readUInt32BE(16)
+  const pngHeight = png.readUInt32BE(20)
+  expect(pngWidth).toBeGreaterThanOrEqual(1500)
+  expect(pngHeight).toBeGreaterThan(pngWidth)
+  if (process.env.SCHEDULE_EXPORT_OUT) {
+    fs.copyFileSync(dlPath, process.env.SCHEDULE_EXPORT_OUT)
+  }
 })
 
 

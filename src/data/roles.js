@@ -40,6 +40,12 @@ export function monthLabel(ym, lang = 'en') {
   return date.toLocaleDateString(lang === 'es' ? 'es-CA' : 'en-CA', { month: 'long', year: 'numeric' }).toUpperCase()
 }
 
+export function posterMonthLabel(ym, lang = 'en') {
+  const [y, m] = String(ym).split('-').map(Number)
+  const date = new Date(y, (m || 1) - 1, 1)
+  return date.toLocaleDateString(lang === 'es' ? 'es-CA' : 'en-CA', { month: 'long' }).toUpperCase()
+}
+
 export function shiftMonth(ym, delta) {
   const [y, m] = String(ym).split('-').map(Number)
   const d = new Date(y, (m || 1) - 1 + delta, 1)
@@ -82,16 +88,22 @@ export function normalizeService(svc) {
 
 export function cardTheme(svc) {
   const sub = fold(svc?.subtitle || '')
-  if (sub.includes('missionary')) return { bg: '#f7b6c2', accent: '#c23a6a', ink: '#2a1220' }
-  if (sub.includes('congreso')) return { bg: '#e8c8f4', accent: '#7a3fa0', ink: '#2a1230' }
-  if (sub.includes('culto jovenes') || sub.includes('culto joven')) return { bg: '#f3b4ea', accent: '#c44bb3', ink: '#2a1230' }
-  if (sub.includes('semana')) return { bg: '#f8e8a0', accent: '#c4a020', ink: '#2a2410' }
-  if (sub.includes('amigos')) return { bg: '#f6edc2', accent: '#c4a04a', ink: '#2a2410' }
-  if (sub.includes('culto general')) return { bg: '#d8d8de', accent: '#5c5c66', ink: '#1c1c22' }
-  if (svc?.type === 'sunday') return { bg: '#f7b6c2', accent: '#c23a6a', ink: '#2a1220' }
-  if (svc?.type === 'thursday') return { bg: '#e8c8f4', accent: '#7a3fa0', ink: '#2a1230' }
-  if (svc?.type === 'event') return { bg: '#f8e8a0', accent: '#c4a020', ink: '#2a2410' }
-  return { bg: '#d6e0f5', accent: '#4b6ab7', ink: '#182848' }
+  if (sub.includes('missionary')) return { bg: '#fcc9c8', accent: '#f53333', title: '#d63636', ink: '#111111' }
+  if (sub.includes('congreso')) return { bg: '#f2cfed', accent: '#c613ac', title: '#a3178f', ink: '#111111' }
+  if (sub.includes('culto jovenes') || sub.includes('culto joven')) return { bg: '#f2cfed', accent: '#c613ac', title: '#a3178f', ink: '#111111' }
+  if (sub.includes('semana')) {
+    if (svc?.type === 'sunday') return { bg: '#feedd3', accent: '#c613ac', title: '#a3178f', ink: '#111111' }
+    return { bg: '#fef2b8', accent: '#c613ac', title: '#a3178f', ink: '#111111' }
+  }
+  if (sub.includes('amigos')) return { bg: '#feedd3', accent: '#ffdd61', title: '#a3178f', ink: '#111111' }
+  if (sub.includes('culto general')) {
+    if (svc?.type === 'sunday') return { bg: '#f2cfed', accent: '#c613ac', title: '#a3178f', ink: '#111111' }
+    return { bg: '#d9d9d9', accent: '#545454', title: '#a3178f', ink: '#111111' }
+  }
+  if (svc?.type === 'sunday') return { bg: '#f2cfed', accent: '#c613ac', title: '#a3178f', ink: '#111111' }
+  if (svc?.type === 'thursday') return { bg: '#d9d9d9', accent: '#545454', title: '#a3178f', ink: '#111111' }
+  if (svc?.type === 'event') return { bg: '#fef2b8', accent: '#c613ac', title: '#a3178f', ink: '#111111' }
+  return { bg: '#dde7f9', accent: '#4b6ab7', title: '#2b4a91', ink: '#111111' }
 }
 
 function fold(s) {

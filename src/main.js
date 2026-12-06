@@ -1444,35 +1444,78 @@ function pageSchedulePrint() {
   const meta = state.scheduleMeta[month] || { practiceNotes: '', banner: '' }
   const list = servicesForMonth(state.services, month)
   const poster = buildPoster(list, { month, practiceNotes: meta.practiceNotes, banner: meta.banner })
+  const zoom = h('div', { class: 'sched-poster-zoom' }, poster)
+  const stage = h('div', { class: 'sched-poster-stage' }, zoom)
+
+  let ro = null
+  const fitPoster = () => {
+    if (!stage.isConnected) {
+      ro?.disconnect()
+      window.removeEventListener('resize', fitPoster)
+      return
+    }
+    const avail = Math.max(240, stage.clientWidth - 16)
+    const scale = Math.min(1, avail / 792)
+    zoom.style.transform = scale < 1 ? `scale(${scale})` : ''
+    stage.style.height = scale < 1 ? `${Math.ceil(poster.offsetHeight * scale + 28)}px` : ''
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    ro = new ResizeObserver(fitPoster)
+    ro.observe(stage)
+  }
+  window.addEventListener('resize', fitPoster)
+  requestAnimationFrame(fitPoster)
+  document.fonts?.ready?.then(fitPoster).catch(() => {})
+
   const root = h('div', {},
     h('div', { class: 'no-print actions', style: { padding: '12px 16px' } },
       h('button', { class: 'btn', onclick: () => window.print() }, t('exportPdf')),
-      h('button', { class: 'btn peach', onclick: () => shareScheduleImage(poster) }, t('shareImage')),
+      h('button', { class: 'btn peach', onclick: () => shareScheduleImage(poster, zoom) }, t('shareImage')),
       h('button', { class: 'btn secondary', onclick: () => go('/schedule?month=' + month) }, t('close'))
     ),
-    poster
+    stage
   )
   return shell(root, { print: true, title: monthLabel(month, state.settings.uiLang) })
 }
 
-async function shareScheduleImage(node) {
+async function shareScheduleImage(node, zoomEl) {
+  const prevTransform = zoomEl ? zoomEl.style.transform : ''
   try {
+    if (document.fonts?.ready) await document.fonts.ready
+    if (zoomEl) zoomEl.style.transform = 'none'
     const { toBlob } = await import('html-to-image')
-    const blob = await toBlob(node, { pixelRatio: 2, backgroundColor: '#ffffff' })
+    const width = node.offsetWidth || 792
+    const height = node.offsetHeight || node.scrollHeight
+    const opts = {
+      width,
+      height,
+      pixelRatio: 2,
+      backgroundColor: '#ffffff',
+      style: { margin: '0', boxShadow: 'none', transform: 'none' }
+    }
+    let blob
+    try {
+      blob = await toBlob(node, opts)
+    } catch {
+      blob = await toBlob(node, { ...opts, skipFonts: true })
+    }
     if (!blob) throw new Error('Could not create image')
     const file = new File([blob], `cupc-schedule-${parseHash().query.month || currentMonth()}.png`, { type: 'image/png' })
     if (navigator.share && navigator.canShare?.({ files: [file] })) {
       await navigator.share({ files: [file], title: t('schedule') })
       return
     }
+    const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
+    a.href = url
     a.download = file.name
     a.click()
-    URL.revokeObjectURL(a.href)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
     toast(t('saved'))
   } catch (e) {
     toast(e.message || String(e))
+  } finally {
+    if (zoomEl) zoomEl.style.transform = prevTransform
   }
 }
 

@@ -22,6 +22,9 @@
   --font: "Roboto", system-ui, sans-serif;
   --font-display: "Quicksand", "Roboto", sans-serif;
   --font-serif: "Roboto Slab", Georgia, serif;
+  --font-poster-serif: "Playfair Display", Georgia, "Times New Roman", serif;
+  --font-poster-condensed: "Barlow Condensed", "Roboto", sans-serif;
+  --font-poster-body: "Quicksand", "Roboto", sans-serif;
   --btn-secondary-bg: #e8edf8;
   --btn-secondary-fg: #182848;
   --btn-secondary-border: #8b9bc9;
@@ -470,44 +473,239 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
   .sched-grid { grid-template-columns: 1fr 1fr 1fr; }
 }
 .sched-card {
-  border-radius: 22px;
-  padding: 14px 16px 16px;
-  border: 3px solid;
-  color: #1c1220;
-  min-height: 200px;
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  border-left: 6px solid;
+  border-radius: 28px;
+  padding: 13px 14px 12px 15px;
+  color: #111111;
+  min-height: 256px;
   text-align: left;
   cursor: pointer;
   box-shadow: var(--shadow);
 }
 .sched-card h3 {
-  font-family: var(--font-display);
-  font-size: 18px; letter-spacing: 0.02em;
-  text-transform: uppercase; margin: 0 0 2px;
+  font-family: var(--font-poster-condensed);
+  font-weight: 500;
+  font-size: 25px;
+  line-height: 1.05;
+  letter-spacing: 0.015em;
+  text-transform: uppercase;
+  margin: 0 0 1px;
 }
-.sched-sub { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; margin-bottom: 8px; opacity: 0.9; }
-.sched-k { font-weight: 800; font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; margin-top: 8px; }
-.sched-v { font-size: 14px; font-weight: 650; }
-.sched-v ul { margin: 2px 0 0 1.1em; padding: 0; }
-.sched-v li { margin: 0; }
+.sched-sub {
+  font-family: var(--font-poster-condensed);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.sched-leader {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-poster-condensed);
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  margin: 4px 0 8px;
+}
+.sched-leader-sep { font-weight: 700; opacity: 0.85; }
+.sched-leader-v { font-weight: 600; }
+.sched-voices-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-poster-body);
+  font-size: 13px;
+  font-weight: 600;
+  color: #222222;
+  margin-bottom: 2px;
+}
+.sched-instruments { margin-top: 8px; }
+.sched-inst-head {
+  font-family: var(--font-poster-condensed);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  color: #111111;
+  margin-bottom: 2px;
+}
+.sched-list {
+  margin: 1px 0 0 1.25em;
+  padding: 0;
+  font-family: var(--font-poster-body);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.38;
+  color: #1a1a1a;
+}
+.sched-list li { margin: 1px 0; }
+.sched-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.sched-ico svg { display: block; }
+.sched-ujier {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-family: var(--font-poster-body);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1a1a1a;
+}
+.sched-ujier-k {
+  font-family: var(--font-poster-condensed);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  color: #111111;
+}
+
+.sched-poster-stage {
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 8px 8px 24px;
+}
+.sched-poster-zoom {
+  width: 792px;
+  flex: 0 0 auto;
+  transform-origin: top center;
+}
 .sched-poster {
-  background: #fff; color: #111;
-  padding: 20px 16px;
-  max-width: 900px; margin: 0 auto;
+  width: 792px;
+  background: #ffffff;
+  color: #111111;
+  padding: 18px 18px 24px;
+  margin: 0 auto;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.10);
 }
-.sched-poster .sched-title { font-size: 42px; color: #111; margin-bottom: 8px; }
-.sched-poster-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; font-weight: 600; }
+.sched-poster .sched-title,
+:root.theme-dark .sched-poster .sched-title {
+  font-family: var(--font-poster-serif);
+  font-size: 72px;
+  font-weight: 800;
+  line-height: 0.98;
+  letter-spacing: 0.08em;
+  color: #000000;
+  margin: 2px 0 10px;
+}
+.sched-poster-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 4px 12px;
+  flex-wrap: nowrap;
+}
+.sched-songs-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-decoration: none;
+  color: #19406b;
+  font-family: var(--font-poster-serif);
+  font-size: 16.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sched-songs-text {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+}
+.sched-poster-head .sched-practice {
+  font-family: var(--font-poster-serif);
+  font-size: 16px;
+  font-weight: 700;
+  color: #111111;
+  text-align: center;
+  flex: 1 1 auto;
+}
 .sched-poster-head .banner-pill {
-  background: #f8e8a0; color: #2a2410; font-weight: 800;
-  padding: 4px 10px; border-radius: 8px; margin-left: auto;
+  background: #ffde59;
+  color: #a64642;
+  font-family: var(--font-poster-body);
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
-.sched-poster .sched-grid { grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
-@media (max-width: 640px) {
-  .sched-poster .sched-grid { grid-template-columns: 1fr; }
+.sched-poster .sched-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  column-gap: 9px;
+  row-gap: 13px;
+}
+.sched-poster .sched-card {
+  min-height: 274px;
+  border-radius: 30px;
+  box-shadow: none;
+  cursor: default;
+}
+
+@page {
+  size: letter portrait;
+  margin: 0.25in;
 }
 @media print {
-  .sched-poster { padding: 0; max-width: none; }
-  .sched-poster .sched-grid { grid-template-columns: 1fr 1fr 1fr !important; }
-  .sched-card { break-inside: avoid; box-shadow: none; }
+  html, body, .app-shell {
+    background: #ffffff !important;
+    color: #111111 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .sched-poster-stage {
+    padding: 0 !important;
+    height: auto !important;
+    width: 100% !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+  .sched-poster-zoom {
+    transform: none !important;
+    width: 100% !important;
+  }
+  .sched-poster {
+    width: 100% !important;
+    max-width: none !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+  }
+  .sched-poster, .sched-poster * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .sched-poster .sched-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  }
+  .sched-card {
+    break-inside: avoid;
+    box-shadow: none;
+  }
 }
 
 .key-set { margin: 12px 0; }
