@@ -1448,28 +1448,37 @@ function pageSchedulePrint() {
   const stage = h('div', { class: 'sched-poster-stage' }, zoom)
 
   let ro = null
+  const fitPosterPrint = () => {
+    const maxPrintH = 975
+    const h = poster.scrollHeight || poster.offsetHeight || 0
+    const printScale = h > maxPrintH ? Math.max(0.55, +(maxPrintH / h).toFixed(3)) : 1
+    poster.style.setProperty('--print-scale', String(printScale))
+  }
   const fitPoster = () => {
     if (!stage.isConnected) {
       ro?.disconnect()
       window.removeEventListener('resize', fitPoster)
+      window.removeEventListener('beforeprint', fitPosterPrint)
       return
     }
     const avail = Math.max(240, stage.clientWidth - 16)
     const scale = Math.min(1, avail / 792)
     zoom.style.transform = scale < 1 ? `scale(${scale})` : ''
     stage.style.height = scale < 1 ? `${Math.ceil(poster.offsetHeight * scale + 28)}px` : ''
+    fitPosterPrint()
   }
   if (typeof ResizeObserver !== 'undefined') {
     ro = new ResizeObserver(fitPoster)
     ro.observe(stage)
   }
   window.addEventListener('resize', fitPoster)
+  window.addEventListener('beforeprint', fitPosterPrint)
   requestAnimationFrame(fitPoster)
   document.fonts?.ready?.then(fitPoster).catch(() => {})
 
   const root = h('div', {},
     h('div', { class: 'no-print actions', style: { padding: '12px 16px' } },
-      h('button', { class: 'btn', onclick: () => window.print() }, t('exportPdf')),
+      h('button', { class: 'btn', onclick: () => { fitPosterPrint(); window.print() } }, t('exportPdf')),
       h('button', { class: 'btn peach', onclick: () => shareScheduleImage(poster, zoom) }, t('shareImage')),
       h('button', { class: 'btn secondary', onclick: () => go('/schedule?month=' + month) }, t('close'))
     ),
