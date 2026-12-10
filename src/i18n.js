@@ -263,7 +263,16 @@ export const STRINGS = {
     viewerCanBuildBadge: 'Viewer · can view songs & schedule, and build services',
     viewerStrictBadge: 'Viewer · view-only',
     editorBadge: 'Editor · can edit songs, schedule & services',
-    adminBadge: 'Admin · full access & role management'
+    adminBadge: 'Admin · full access & role management',
+    myProfile: 'My profile',
+    notInTeam: 'Not in a team yet (local mode)',
+    joinATeam: 'Join a team',
+    noNameSet: 'No name set',
+    deviceAccount: 'Signed in on this device',
+    notSignedIn: 'Not signed in',
+    roleLocal: 'Local',
+    refresh: 'Refresh',
+    noTeamMembersYet: 'No team members found yet.'
   },
   es: {
     appName: 'CUPC Alabanza',
@@ -529,7 +538,16 @@ export const STRINGS = {
     viewerCanBuildBadge: 'Solo ver · puede ver canciones/horario y armar servicios',
     viewerStrictBadge: 'Solo ver · solo lectura',
     editorBadge: 'Editor · puede editar canciones, horario y servicios',
-    adminBadge: 'Admin · acceso total y gestión de roles'
+    adminBadge: 'Admin · acceso total y gestión de roles',
+    myProfile: 'Mi perfil',
+    notInTeam: 'Aún no estás en un equipo (modo local)',
+    joinATeam: 'Unirme a un equipo',
+    noNameSet: 'Sin nombre',
+    deviceAccount: 'Sesión en este dispositivo',
+    notSignedIn: 'Sin iniciar sesión',
+    roleLocal: 'Local',
+    refresh: 'Actualizar',
+    noTeamMembersYet: 'Aún no hay miembros del equipo.'
   }
 }
 

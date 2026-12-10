@@ -268,6 +268,18 @@ export async function listTeamMembers(settings) {
   return Array.isArray(data) ? data : (data || [])
 }
 
+export async function listTeamProfiles(settings) {
+  const sb = await getClient(settings)
+  if (!sb || !settings?.teamId) return []
+  const { data, error } = await sb
+    .from('profiles')
+    .select('id,display_name,role,can_edit')
+    .eq('team_id', settings.teamId)
+    .order('role', { ascending: false })
+  if (error) throw error
+  return (data || []).map((p) => ({ ...p, protected: false }))
+}
+
 export async function rotateEditorCode(settings) {
   return rpcOrThrow(settings, 'rotate_editor_code')
 }

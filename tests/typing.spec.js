@@ -20,11 +20,11 @@ const FIELDS = [
   { hash: '#/services/new', sel: '[data-field="instrument-player"]' },
   { hash: '#/schedule?month=2026-11', sel: '[data-field="sched-practice"]' },
   { hash: '#/schedule?month=2026-11', sel: '[data-field="sched-banner"]' },
-  { hash: '#/settings', sel: '[data-field="settings-name"]' },
-  { hash: '#/settings', sel: '[data-field="settings-join"]' },
-  { hash: '#/settings', sel: '[data-field="settings-editor"]' },
-  { hash: '#/settings', sel: '[data-field="settings-email"]' },
-  { hash: '#/settings', sel: '[data-field="settings-url"]', openAdvanced: true },
+  { hash: '#/settings', sel: '[data-field="settings-name"]', openSync: true },
+  { hash: '#/settings', sel: '[data-field="settings-join"]', openSync: true },
+  { hash: '#/settings', sel: '[data-field="settings-editor"]', openSync: true },
+  { hash: '#/settings', sel: '[data-field="settings-email"]', openSync: true },
+  { hash: '#/settings', sel: '[data-field="settings-url"]', openSync: true, openAdvanced: true },
   { hash: '#/import', sel: '[data-field="import-paste"]' }
 ]
 
@@ -33,12 +33,15 @@ async function waitReady(page) {
   await expect(page.getByRole('heading', { name: /Services|Servicios/ }).first()).toBeVisible({ timeout: 20_000 })
 }
 
-async function typeAndStay(page, sel, text, { openAdvanced = false } = {}) {
-  if (openAdvanced) {
-    const details = page.locator('details.advanced-sync')
-    await expect(details).toBeVisible()
-    await details.locator('summary').click()
-  }
+async function openDetails(page, selector) {
+  const details = page.locator(selector).first()
+  await expect(details).toBeVisible()
+  if (!(await details.evaluate((el) => el.open))) await details.locator('summary').first().click()
+}
+
+async function typeAndStay(page, sel, text, { openAdvanced = false, openSync = false } = {}) {
+  if (openSync) await openDetails(page, 'details.team-sync-details')
+  if (openAdvanced) await openDetails(page, 'details.advanced-sync')
   const loc = page.locator(sel).first()
   await expect(loc).toBeVisible()
   await loc.evaluate((el) => { el.value = '' })
@@ -58,14 +61,14 @@ async function typeAllMajorFields(page) {
       lastHash = field.hash
       await expect(page.locator('.page, .app-shell').first()).toBeVisible()
     }
-    await typeAndStay(page, field.sel, PHRASE, { openAdvanced: !!field.openAdvanced })
+    await typeAndStay(page, field.sel, PHRASE, { openAdvanced: !!field.openAdvanced, openSync: !!field.openSync })
   }
 }
 
 test('types a multi-word string into each major field without losing focus', async ({ page }) => {
   await waitReady(page)
   await page.goto('./#/settings')
-  await expect(page.locator('.build-stamp')).toContainText('cupc-worship-v16')
+  await expect(page.locator('.build-stamp')).toContainText('cupc-worship-v17')
   await typeAllMajorFields(page)
 })
 
@@ -164,7 +167,7 @@ test('keeps focus while typing under a mocked signed-in sync session', async ({ 
   expect(await page.evaluate(() => document.activeElement && document.activeElement.__focusProbe === 1)).toBe(true)
 
   await page.goto('./#/settings')
-  await typeAndStay(page, '[data-field="settings-name"]', 'hello ')
+  await typeAndStay(page, '[data-field="settings-name"]', 'hello ', { openSync: true })
   await page.evaluate(() => window.dispatchEvent(new HashChangeEvent('hashchange')))
   await page.keyboard.type('world team', { delay: 20 })
   await expect(page.locator('[data-field="settings-name"]').first()).toHaveValue(PHRASE)

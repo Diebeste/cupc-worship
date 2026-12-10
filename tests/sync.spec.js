@@ -126,9 +126,16 @@ async function waitReady(page) {
   await expect(page.getByRole('heading', { name: /Settings|Ajustes/ }).first()).toBeVisible({ timeout: 20_000 })
 }
 
+async function openTeamSync(page) {
+  const details = page.locator('details.team-sync-details').first()
+  await expect(details).toBeVisible()
+  if (!(await details.evaluate((el) => el.open))) await details.locator('summary').first().click()
+}
+
 test('join without a session signs in anonymously then joins once', async ({ page }) => {
   const calls = await mockSupabase(page, { session: null, profile: null, delayJoinMs: 400 })
   await waitReady(page)
+  await openTeamSync(page)
   await page.getByPlaceholder('Your name').or(page.getByPlaceholder('Tu nombre')).fill('Kathy')
   const joinBtn = page.getByRole('button', { name: /^Join team$|^Unirse$/ })
   await joinBtn.click()
@@ -148,6 +155,9 @@ test('already on a team skips the join RPC and shows membership', async ({ page 
   const calls = await mockSupabase(page, { session, profile })
   await waitReady(page)
   await expect(page.locator('.team-membership')).toContainText("You're in CUPC Mississauga Worship (admin)", { timeout: 15_000 })
+  await expect(page.locator('.profile-role-chip')).toHaveText('Admin')
+  await expect(page.locator('details.team-sync-details')).not.toHaveAttribute('open', '')
+  await openTeamSync(page)
   await page.getByRole('button', { name: /^Join team$|^Unirse$/ }).click()
   await expect(page.locator('.team-membership')).toContainText("You're in CUPC Mississauga Worship (admin)")
   await expect(page.getByText('permission denied')).toHaveCount(0)
@@ -180,6 +190,7 @@ test('permission-denied style errors show a friendly toast, not raw Postgres', a
     return route.fulfill({ status: 200, json: {}, headers: cors() })
   })
   await waitReady(page)
+  await openTeamSync(page)
   await page.getByRole('button', { name: /^Join team$|^Unirse$/ }).click()
   await expect(page.locator('.toast')).toBeVisible()
   await expect(page.locator('.toast')).toHaveText(FRIENDLY)

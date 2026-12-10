@@ -917,3 +917,44 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
   word-break: break-all;
   margin: 6px 0 10px;
 }
+.profile-card {
+  margin-top: 8px;
+}
+.profile-name {
+  margin-top: 6px;
+}
+.profile-team {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.profile-team .help {
+  margin: 2px 0;
+}
+.settings-details {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-top: 14px;
+}
+.settings-details > summary {
+  cursor: pointer;
+  font-weight: 700;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.settings-details > summary::-webkit-details-marker {
+  display: none;
+}
+.settings-details > summary::after {
+  content: '▾';
+  font-size: 14px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.settings-details[open] > summary::after {
+  transform: rotate(180deg);
+}

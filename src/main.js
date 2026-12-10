@@ -32,6 +32,7 @@ const state = {
   latestInvite: null,
   inviteDraftName: '',
   inviteDraftRole: 'viewer',
+  teamSyncOpen: false,
   revealedEditorCode: '',
   online: navigator.onLine,
   importPreview: null,
@@ -1622,7 +1623,9 @@ async function submitInvite(token, nameOverride) {
     replaceHashSilent('/settings')
     toast(t('join'))
     await tryPull()
-    if (s.role === 'admin') await refreshAdminPanel()
+    state.adminTried = true
+    state.teamSyncOpen = false
+    await refreshAdminPanel()
   } catch (e) { syncToast(e) }
   finally { state.syncBusy = false; render() }
 }
@@ -1645,42 +1648,122 @@ async function submitJoin(editorValue) {
     await persistSettings()
     toast(data?.alreadyMember ? membershipLabel(s) : t('join'))
     await tryPull()
-    if (s.role === 'admin') await refreshAdminPanel()
+    state.adminTried = true
+    await refreshAdminPanel()
   } catch (e) { syncToast(e) }
   finally { state.syncBusy = false; render() }
 }
 
 async function refreshAdminPanel() {
-  if (state.settings.role !== 'admin' || !state.settings.teamId) return
-  try {
-    state.adminState = await sync.loadAdminState(state.settings)
-    if (state.adminState?.viewers_can_build_services != null) {
-      state.settings.viewersCanBuild = !!state.adminState.viewers_can_build_services
-      await persistSettings()
+  if (!state.settings.teamId) return
+  if (state.settings.role === 'admin') {
+    try {
+      state.adminState = await sync.loadAdminState(state.settings)
+      if (state.adminState?.viewers_can_build_services != null) {
+        state.settings.viewersCanBuild = !!state.adminState.viewers_can_build_services
+        await persistSettings()
+      }
+    } catch (e) {
+      console.warn('admin state', e)
     }
-    state.adminMembers = await sync.listTeamMembers(state.settings)
+    try {
+      state.adminMembers = await sync.listTeamMembers(state.settings)
+    } catch {
+      try {
+        state.adminMembers = await sync.listTeamProfiles(state.settings)
+      } catch (e) {
+        console.warn('team members', e)
+      }
+    }
     try {
       state.adminInvites = await sync.listTeamInvites(state.settings)
     } catch {
       state.adminInvites = []
     }
-  } catch (e) {
-    console.warn('admin panel', e)
+  } else {
+    try {
+      state.adminMembers = await sync.listTeamProfiles(state.settings)
+    } catch (e) {
+      console.warn('team members', e)
+    }
   }
 }
 
-function adminPanel() {
+function profileRoleBadge(s) {
+  if (!s.teamId) return t('roleLocal')
+  if (s.role === 'admin') return t('roleAdminShort')
+  return s.canEdit ? t('roleEditor') : t('roleViewer')
+}
+
+function profileCard() {
+  const s = state.settings
+  const accountLine = s.userEmail || (s.userId ? t('deviceAccount') : t('notSignedIn'))
+  return h('div', { class: 'card profile-card' },
+    h('div', { class: 'row spread' },
+      h('h3', {}, t('myProfile')),
+      h('span', { class: 'chip profile-role-chip' }, profileRoleBadge(s))
+    ),
+    h('div', { class: 'profile-name list-title' }, s.displayName || t('noNameSet')),
+    h('div', { class: 'meta' }, accountLine),
+    s.teamId
+      ? h('div', { class: 'profile-team' },
+        h('p', { class: 'help team-membership' }, membershipLabel(s)),
+        h('p', { class: 'help team-role-note' }, membershipPermissionNote(s)),
+        h('div', { class: 'actions', style: { marginTop: '10px' } },
+          h('button', { class: 'btn secondary', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+            state.syncBusy = true; render()
+            try {
+              await tryPull()
+              await refreshAdminPanel()
+              toast(t('synced'))
+            } finally { state.syncBusy = false; render() }
+          } }, t('syncNow')),
+          s.userId ? h('button', { class: 'btn ghost', type: 'button', onclick: async () => {
+            await sync.signOut(s)
+            s.userId = ''
+            s.userEmail = ''
+            s.teamId = ''
+            s.role = 'admin'
+            s.canEdit = true
+            s.viewersCanBuild = true
+            s.lastSync = null
+            state.adminState = null
+            state.adminMembers = []
+            state.adminInvites = []
+            state.latestInvite = null
+            state.adminTried = false
+            await persistSettings()
+            toast(t('signOut'))
+            render()
+          } }, t('signOut')) : null
+        )
+      )
+      : h('div', { class: 'profile-team' },
+        h('p', { class: 'help team-membership' }, t('notInTeam')),
+        h('div', { class: 'actions', style: { marginTop: '10px' } },
+          h('button', { class: 'btn peach', type: 'button', onclick: () => {
+            state.teamSyncOpen = true
+            render()
+          } }, t('joinATeam'))
+        )
+      )
+  )
+}
+
+function teamSection() {
+  const s = state.settings
+  const isAdmin = s.role === 'admin'
   const info = state.adminState || {}
   const members = state.adminMembers || []
   const invites = state.adminInvites || []
-  if (!info.join_code && !state.adminLoading && !state.adminTried) {
+  if (!state.adminLoading && !state.adminTried) {
     state.adminLoading = true
     state.adminTried = true
     refreshAdminPanel().finally(() => { state.adminLoading = false; render() })
   }
   const revealed = state.revealedEditorCode
-  const viewersBuild = state.settings.viewersCanBuild !== false
-  const joinCode = info.join_code || state.settings.joinCode || 'CUPC-ALABANZA'
+  const viewersBuild = s.viewersCanBuild !== false
+  const joinCode = info.join_code || s.joinCode || 'CUPC-ALABANZA'
 
   const inviteName = h('input', {
     'data-field': 'invite-name',
@@ -1699,136 +1782,11 @@ function adminPanel() {
   const latest = state.latestInvite
   const latestUrl = latest?.token ? inviteUrlForToken(latest.token, latest.display_name) : ''
 
-  return h('div', { class: 'admin-panel', style: { marginTop: '20px' } },
-    h('hr', { class: 'sep' }),
-    h('h3', {}, t('teamCodes')),
-    h('div', { class: 'field' },
-      h('label', {}, t('teamJoinCode')),
-      h('p', { class: 'help team-join-code' }, joinCode)
-    ),
-    h('div', { class: 'actions' },
-      h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(joinUrlForCode(joinCode)) }, t('copyViewOnlyLink')),
-      h('button', { class: 'btn secondary', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
-        if (state.syncBusy) return
-        if (!confirm(t('rotateJoin') + '?')) return
-        state.syncBusy = true; render()
-        try {
-          const data = await sync.rotateJoinCode(state.settings)
-          if (data?.join_code) {
-            state.settings.joinCode = data.join_code
-            if (state.adminState) state.adminState.join_code = data.join_code
-            await persistSettings()
-            toast(t('codeRotated'))
-          }
-        } catch (e) { syncToast(e) }
-        finally { state.syncBusy = false; render() }
-      } }, t('rotateJoin'))
-    ),
-    h('p', { class: 'help', style: { marginTop: '12px' } }, info.has_editor_code ? t('leaderCodeSet') : t('leaderCodeUnset')),
-    revealed ? h('div', { class: 'field' },
-      h('label', {}, t('newLeaderCode')),
-      h('p', { class: 'help new-leader-code' }, revealed),
-      h('button', { class: 'btn secondary', type: 'button', onclick: async () => { await copyText(revealed); toast(t('copied')) } }, t('copyCode'))
-    ) : null,
-    h('button', { class: 'btn', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
-      if (state.syncBusy) return
-      state.syncBusy = true; render()
-      try {
-        const data = await sync.rotateEditorCode(state.settings)
-        state.revealedEditorCode = data?.editor_code || ''
-        if (state.adminState) state.adminState.has_editor_code = true
-        toast(t('codeRotated'))
-      } catch (e) { syncToast(e) }
-      finally { state.syncBusy = false; render() }
-    } }, t('rotateLeader')),
-
-    h('h3', { style: { marginTop: '20px' } }, t('teamPermissions')),
-    h('label', { class: 'perm-toggle card' },
-      h('input', {
-        type: 'checkbox',
-        'data-field': 'allow-viewers-build',
-        checked: viewersBuild,
-        disabled: !!state.syncBusy,
-        onchange: async (e) => {
-          const next = !!e.target.checked
-          state.syncBusy = true; render()
-          try {
-            const data = await sync.setTeamViewerBuild(state.settings, next)
-            const val = data?.viewers_can_build_services ?? next
-            state.settings.viewersCanBuild = !!val
-            if (state.adminState) state.adminState.viewers_can_build_services = !!val
-            await persistSettings()
-            toast(t('saved'))
-          } catch (err) { syncToast(err) }
-          finally { state.syncBusy = false; render() }
-        }
-      }),
-      h('div', { class: 'grow' },
-        h('div', { class: 'list-title' }, t('allowViewersBuild')),
-        h('div', { class: 'meta' }, t('allowViewersBuildHint'))
-      )
-    ),
-
-    h('h3', { style: { marginTop: '20px' } }, t('addTeamMember')),
-    h('p', { class: 'help' }, t('addTeamMemberHint')),
-    h('div', { class: 'card invite-form' },
-      h('div', { class: 'grid-2' },
-        h('div', { class: 'field' }, h('label', {}, t('displayName')), inviteName),
-        h('div', { class: 'field' }, h('label', {}, t('role')), inviteRole)
-      ),
-      h('button', {
-        class: 'btn peach',
-        type: 'button',
-        'data-field': 'create-invite',
-        disabled: !!state.syncBusy,
-        onclick: async () => {
-          if (state.syncBusy) return
-          state.syncBusy = true; render()
-          try {
-            const inv = await sync.createTeamInvite(state.settings, state.inviteDraftName, state.inviteDraftRole || 'viewer')
-            state.latestInvite = inv
-            state.inviteDraftName = ''
-            state.inviteDraftRole = 'viewer'
-            toast(t('inviteCreated'))
-            await refreshAdminPanel()
-          } catch (e) { syncToast(e) }
-          finally { state.syncBusy = false; render() }
-        }
-      }, t('createInvite'))
-    ),
-    latestUrl ? h('div', { class: 'card invite-box' },
-      h('div', { class: 'list-title' }, latest.display_name || t('unnamedInvite'), ' ', h('span', { class: 'chip' }, t(latest.role === 'admin' ? 'roleAdminShort' : latest.role === 'editor' ? 'roleEditor' : 'roleViewer'))),
-      h('p', { class: 'help invite-url' }, latestUrl),
-      h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(latestUrl) }, t('copyInviteLink'))
-    ) : null,
-    invites.length ? h('div', { class: 'pending-invites' },
-      h('div', { class: 'meta', style: { marginTop: '10px', fontWeight: 700 } }, t('pendingInvites')),
-      ...invites.map((inv) => {
-        const url = inviteUrlForToken(inv.token, inv.display_name)
-        return h('div', { class: 'row member-row', style: { marginTop: '8px' } },
-          h('div', { class: 'grow' },
-            h('div', {}, inv.display_name || t('unnamedInvite')),
-            h('div', { class: 'meta' }, roleLabelForKey(inv.role))
-          ),
-          h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(url) }, t('copyInviteLink')),
-          h('button', { class: 'btn ghost', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
-            try {
-              await sync.revokeTeamInvite(state.settings, inv.id)
-              if (state.latestInvite?.id === inv.id) state.latestInvite = null
-              toast(t('inviteRevoked'))
-              await refreshAdminPanel()
-              render()
-            } catch (e) { syncToast(e) }
-          } }, t('revokeInvite'))
-        )
-      })
-    ) : null,
-
-    h('h3', { style: { marginTop: '20px' } }, t('teamMembersAdmin')),
-    ...members.map((m) => {
-      const isSelf = m.id === state.settings.userId
+  const memberRows = members.length
+    ? members.map((m) => {
+      const isSelf = m.id === s.userId
       const curRole = memberRoleValue(m)
-      const canManage = !m.protected && !isSelf
+      const canManage = isAdmin && !m.protected && !isSelf
       const roleSelect = canManage ? h('select', {
         class: 'role-select',
         'data-field': 'member-role-select',
@@ -1839,7 +1797,7 @@ function adminPanel() {
           if (next === curRole) return
           state.syncBusy = true; render()
           try {
-            await sync.setTeamMemberRole(state.settings, m.id, next)
+            await sync.setTeamMemberRole(s, m.id, next)
             toast(t('roleUpdated'))
             await refreshAdminPanel()
           } catch (err) {
@@ -1864,7 +1822,7 @@ function adminPanel() {
         canManage ? h('button', { class: 'btn ghost', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
           if (!confirm(t('removeMember') + '?')) return
           try {
-            await sync.removeTeamMember(state.settings, m.id)
+            await sync.removeTeamMember(s, m.id)
             toast(t('memberRemoved'))
             await refreshAdminPanel()
             render()
@@ -1872,6 +1830,151 @@ function adminPanel() {
         } }, t('removeMember')) : null
       )
     })
+    : [h('p', { class: 'help' }, state.adminLoading ? t('loading') : t('noTeamMembersYet'))]
+
+  return h('div', { class: 'admin-panel', style: { marginTop: '14px' } },
+    h('div', { class: 'card' },
+      h('div', { class: 'row spread' },
+        h('h3', {}, t('teamMembersAdmin'), members.length ? h('span', { class: 'chip', style: { marginLeft: '8px' } }, String(members.length)) : null),
+        h('button', { class: 'btn ghost', type: 'button', disabled: !!state.syncBusy || !!state.adminLoading, onclick: async () => {
+          state.adminLoading = true; render()
+          try {
+            await refreshAdminPanel()
+          } finally { state.adminLoading = false; render() }
+        } }, t('refresh'))
+      ),
+      ...memberRows
+    ),
+
+    isAdmin ? h('div', { class: 'admin-controls' },
+      h('h3', { style: { marginTop: '16px' } }, t('addTeamMember')),
+      h('p', { class: 'help' }, t('addTeamMemberHint')),
+      h('div', { class: 'card invite-form' },
+        h('div', { class: 'grid-2' },
+          h('div', { class: 'field' }, h('label', {}, t('displayName')), inviteName),
+          h('div', { class: 'field' }, h('label', {}, t('role')), inviteRole)
+        ),
+        h('div', { class: 'actions' },
+          h('button', {
+            class: 'btn peach',
+            type: 'button',
+            'data-field': 'create-invite',
+            disabled: !!state.syncBusy,
+            onclick: async () => {
+              if (state.syncBusy) return
+              state.syncBusy = true; render()
+              try {
+                const inv = await sync.createTeamInvite(s, state.inviteDraftName, state.inviteDraftRole || 'viewer')
+                state.latestInvite = inv
+                state.inviteDraftName = ''
+                state.inviteDraftRole = 'viewer'
+                toast(t('inviteCreated'))
+                await refreshAdminPanel()
+              } catch (e) { syncToast(e) }
+              finally { state.syncBusy = false; render() }
+            }
+          }, t('createInvite')),
+          h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(joinUrlForCode(joinCode)) }, t('copyViewOnlyLink'))
+        )
+      ),
+      latestUrl ? h('div', { class: 'card invite-box' },
+        h('div', { class: 'list-title' }, latest.display_name || t('unnamedInvite'), ' ', h('span', { class: 'chip' }, t(latest.role === 'admin' ? 'roleAdminShort' : latest.role === 'editor' ? 'roleEditor' : 'roleViewer'))),
+        h('p', { class: 'help invite-url' }, latestUrl),
+        h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(latestUrl) }, t('copyInviteLink'))
+      ) : null,
+      invites.length ? h('div', { class: 'pending-invites card' },
+        h('div', { class: 'meta', style: { fontWeight: 700, marginBottom: '4px' } }, t('pendingInvites')),
+        ...invites.map((inv) => {
+          const url = inviteUrlForToken(inv.token, inv.display_name)
+          return h('div', { class: 'row member-row', style: { marginTop: '6px' } },
+            h('div', { class: 'grow' },
+              h('div', {}, inv.display_name || t('unnamedInvite')),
+              h('div', { class: 'meta' }, roleLabelForKey(inv.role))
+            ),
+            h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(url) }, t('copyInviteLink')),
+            h('button', { class: 'btn ghost', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+              try {
+                await sync.revokeTeamInvite(s, inv.id)
+                if (state.latestInvite?.id === inv.id) state.latestInvite = null
+                toast(t('inviteRevoked'))
+                await refreshAdminPanel()
+                render()
+              } catch (e) { syncToast(e) }
+            } }, t('revokeInvite'))
+          )
+        })
+      ) : null,
+
+      h('h3', { style: { marginTop: '16px' } }, t('teamPermissions')),
+      h('label', { class: 'perm-toggle card' },
+        h('input', {
+          type: 'checkbox',
+          'data-field': 'allow-viewers-build',
+          checked: viewersBuild,
+          disabled: !!state.syncBusy,
+          onchange: async (e) => {
+            const next = !!e.target.checked
+            state.syncBusy = true; render()
+            try {
+              const data = await sync.setTeamViewerBuild(s, next)
+              const val = data?.viewers_can_build_services ?? next
+              s.viewersCanBuild = !!val
+              if (state.adminState) state.adminState.viewers_can_build_services = !!val
+              await persistSettings()
+              toast(t('saved'))
+            } catch (err) { syncToast(err) }
+            finally { state.syncBusy = false; render() }
+          }
+        }),
+        h('div', { class: 'grow' },
+          h('div', { class: 'list-title' }, t('allowViewersBuild')),
+          h('div', { class: 'meta' }, t('allowViewersBuildHint'))
+        )
+      ),
+
+      h('details', { class: 'settings-details team-codes-details', style: { marginTop: '12px' } },
+        h('summary', {}, t('teamCodes')),
+        h('div', { class: 'field', style: { marginTop: '12px' } },
+          h('label', {}, t('teamJoinCode')),
+          h('p', { class: 'help team-join-code' }, joinCode)
+        ),
+        h('div', { class: 'actions' },
+          h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(joinUrlForCode(joinCode)) }, t('copyViewOnlyLink')),
+          h('button', { class: 'btn secondary', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+            if (state.syncBusy) return
+            if (!confirm(t('rotateJoin') + '?')) return
+            state.syncBusy = true; render()
+            try {
+              const data = await sync.rotateJoinCode(s)
+              if (data?.join_code) {
+                s.joinCode = data.join_code
+                if (state.adminState) state.adminState.join_code = data.join_code
+                await persistSettings()
+                toast(t('codeRotated'))
+              }
+            } catch (e) { syncToast(e) }
+            finally { state.syncBusy = false; render() }
+          } }, t('rotateJoin'))
+        ),
+        h('p', { class: 'help', style: { marginTop: '12px' } }, info.has_editor_code ? t('leaderCodeSet') : t('leaderCodeUnset')),
+        revealed ? h('div', { class: 'field' },
+          h('label', {}, t('newLeaderCode')),
+          h('p', { class: 'help new-leader-code' }, revealed),
+          h('button', { class: 'btn secondary', type: 'button', onclick: async () => { await copyText(revealed); toast(t('copied')) } }, t('copyCode'))
+        ) : null,
+        h('button', { class: 'btn', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+          if (state.syncBusy) return
+          state.syncBusy = true; render()
+          try {
+            const data = await sync.rotateEditorCode(s)
+            state.revealedEditorCode = data?.editor_code || ''
+            if (state.adminState) state.adminState.has_editor_code = true
+            toast(t('codeRotated'))
+          } catch (e) { syncToast(e) }
+          finally { state.syncBusy = false; render() }
+        } }, t('rotateLeader'))
+      )
+    ) : null
   )
 }
 
@@ -1888,9 +1991,71 @@ function pageSettings() {
   const name = h('input', { 'data-field': 'settings-name', value: s.displayName || nameParam || '', placeholder: t('displayName') })
   const editor = h('input', { class: 'editor-code', 'data-field': 'settings-editor', value: '', placeholder: 'CUPC-ED-…', autocomplete: 'off' })
 
+  const syncOpen = !!(state.teamSyncOpen || inviteToken || joinParam)
+  const syncDetails = h('details', {
+    class: 'settings-details team-sync-details',
+    open: syncOpen,
+    ontoggle: (e) => { state.teamSyncOpen = !!e.currentTarget.open }
+  },
+    h('summary', {},
+      h('span', {}, t('teamSync')),
+      h('span', { class: 'chip', style: { marginLeft: '8px' } }, sync.isConfigured(s) ? t('syncOn') : t('syncOff'))
+    ),
+    h('div', { style: { marginTop: '12px' } },
+      h('p', { class: 'help' }, t('joinHint')),
+      inviteToken ? h('div', { class: 'card invite-box', style: { marginTop: '12px' } },
+        h('div', { class: 'list-title' }, t('inviteBannerTitle')),
+        h('p', { class: 'help' }, t('inviteBannerHint', { team: 'CUPC Mississauga Worship' })),
+        h('button', {
+          class: 'btn peach',
+          type: 'button',
+          'data-field': 'accept-invite',
+          disabled: !!state.syncBusy,
+          onclick: () => submitInvite(inviteToken, name.value)
+        }, state.syncBusy ? t('joining') : t('acceptInvite'))
+      ) : null,
+      h('div', { class: 'field', style: { marginTop: '12px' } }, h('label', {}, t('displayName')), name),
+      h('div', { class: 'field' }, h('label', {}, t('joinCode')), join),
+      h('div', { class: 'field' }, h('label', {}, t('editorCode')), editor),
+      h('p', { class: 'help' }, t('editorCodeHint')),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn peach', type: 'button', disabled: !!state.syncBusy, onclick: () => submitJoin() }, state.syncBusy ? t('joining') : t('join'))
+      ),
+      h('hr', { class: 'sep' }),
+      h('h3', {}, t('backupLogin')),
+      h('p', { class: 'help' }, t('backupLoginHint')),
+      h('div', { class: 'field' }, h('label', {}, t('magicLink')), email),
+      h('button', { class: 'btn secondary', type: 'button', onclick: async () => {
+        s.displayName = name.value.trim()
+        s.userEmail = email.value.trim()
+        await persistSettings()
+        try {
+          await sync.sendMagicLink(s, email.value.trim(), `${location.origin}${BASE}`)
+          toast(t('linkSent'))
+        } catch (e) { syncToast(e) }
+      } }, t('sendLink')),
+      h('details', { class: 'advanced-sync', style: { marginTop: '16px' } },
+        h('summary', {}, t('advancedSync')),
+        h('div', { class: 'field', style: { marginTop: '12px' } }, h('label', {}, t('supabaseUrl')), url),
+        h('div', { class: 'field' }, h('label', {}, t('supabaseKey')), key),
+        h('button', { class: 'btn', type: 'button', onclick: async () => {
+          s.supabaseUrl = url.value.trim().replace(/\/$/, '')
+          s.supabaseAnonKey = key.value.trim()
+          await persistSettings()
+          toast(t('saved'))
+          render()
+        } }, t('connect'))
+      )
+    )
+  )
+
   const page = h('div', { class: 'page' },
     h('div', { class: 'page-head' }, h('h2', {}, t('settings'))),
     h('p', { class: 'help build-stamp' }, 'Version ' + APP_VERSION),
+    profileCard(),
+    s.teamId ? teamSection() : null,
+    syncDetails,
+    h('hr', { class: 'sep' }),
     h('div', { class: 'field' },
       h('label', {}, t('uiLanguage')),
       h('div', { class: 'seg' },
@@ -1915,83 +2080,6 @@ function pageSettings() {
     h('p', { class: 'help' }, t('installHint')),
     h('p', { class: 'help' }, t('installIos')),
     h('p', { class: 'help' }, t('installAndroid')),
-    h('hr', { class: 'sep' }),
-    h('h3', {}, t('teamSync')),
-    h('p', { class: 'help' }, t('joinHint')),
-    h('p', { class: 'meta' }, sync.isConfigured(s) ? t('syncOn') : t('syncOff')),
-    inviteToken ? h('div', { class: 'card invite-box', style: { marginTop: '12px' } },
-      h('div', { class: 'list-title' }, t('inviteBannerTitle')),
-      h('p', { class: 'help' }, t('inviteBannerHint', { team: 'CUPC Mississauga Worship' })),
-      h('button', {
-        class: 'btn peach',
-        type: 'button',
-        'data-field': 'accept-invite',
-        disabled: !!state.syncBusy,
-        onclick: () => submitInvite(inviteToken, name.value)
-      }, state.syncBusy ? t('joining') : t('acceptInvite'))
-    ) : null,
-    h('div', { class: 'field', style: { marginTop: '16px' } }, h('label', {}, t('displayName')), name),
-    h('div', { class: 'field' }, h('label', {}, t('joinCode')), join),
-    h('div', { class: 'field' }, h('label', {}, t('editorCode')), editor),
-    h('p', { class: 'help' }, t('editorCodeHint')),
-    s.teamId ? h('p', { class: 'help team-membership' }, membershipLabel(s)) : null,
-    s.teamId ? h('p', { class: 'help team-role-note' }, membershipPermissionNote(s)) : null,
-    h('div', { class: 'actions' },
-      h('button', { class: 'btn peach', type: 'button', disabled: !!state.syncBusy, onclick: () => submitJoin() }, state.syncBusy ? t('joining') : t('join')),
-      s.teamId ? h('button', { class: 'btn secondary', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
-        state.syncBusy = true; render()
-        try {
-          await tryPull()
-          if (s.role === 'admin') await refreshAdminPanel()
-          toast(t('synced'))
-        } finally { state.syncBusy = false; render() }
-      } }, t('syncNow')) : null
-    ),
-    h('hr', { class: 'sep' }),
-    h('h3', {}, t('backupLogin')),
-    h('p', { class: 'help' }, t('backupLoginHint')),
-    h('div', { class: 'field' }, h('label', {}, t('magicLink')), email),
-    h('button', { class: 'btn secondary', onclick: async () => {
-      s.displayName = name.value.trim()
-      s.userEmail = email.value.trim()
-      await persistSettings()
-      try {
-        await sync.sendMagicLink(s, email.value.trim(), `${location.origin}${BASE}`)
-        toast(t('linkSent'))
-      } catch (e) { syncToast(e) }
-    } }, t('sendLink')),
-    s.userEmail ? h('p', { class: 'help' }, t('signedInAs') + ' ' + (s.userEmail || '')) : null,
-    s.userId ? h('button', { class: 'btn ghost', type: 'button', onclick: async () => {
-      await sync.signOut(s)
-      s.userId = ''
-      s.userEmail = ''
-      s.teamId = ''
-      s.role = 'admin'
-      s.canEdit = true
-      s.viewersCanBuild = true
-      s.lastSync = null
-      state.adminState = null
-      state.adminMembers = []
-      state.adminInvites = []
-      state.latestInvite = null
-      state.adminTried = false
-      await persistSettings()
-      toast(t('signOut'))
-      render()
-    } }, t('signOut')) : null,
-    s.role === 'admin' && s.teamId && s.userId ? adminPanel() : null,
-    h('details', { class: 'advanced-sync', style: { marginTop: '20px' } },
-      h('summary', {}, t('advancedSync')),
-      h('div', { class: 'field', style: { marginTop: '12px' } }, h('label', {}, t('supabaseUrl')), url),
-      h('div', { class: 'field' }, h('label', {}, t('supabaseKey')), key),
-      h('button', { class: 'btn', onclick: async () => {
-        s.supabaseUrl = url.value.trim().replace(/\/$/, '')
-        s.supabaseAnonKey = key.value.trim()
-        await persistSettings()
-        toast(t('saved'))
-        render()
-      } }, t('connect'))
-    ),
     h('hr', { class: 'sep' }),
     h('h3', {}, t('backup')),
     h('div', { class: 'actions' },
@@ -2120,6 +2208,9 @@ async function tryPull() {
       state.settings.role = result.profile.role || state.settings.role
       state.settings.teamId = result.profile.team_id || state.settings.teamId
       state.settings.canEdit = !!result.profile.can_edit || result.profile.role === 'admin'
+      if (result.profile.display_name && !state.settings.displayName) {
+        state.settings.displayName = result.profile.display_name
+      }
       if (result.team?.viewers_can_build_services != null) {
         state.settings.viewersCanBuild = !!result.team.viewers_can_build_services
       }
@@ -2229,6 +2320,7 @@ async function boot() {
       }
       if (event === 'SIGNED_IN') {
         await tryPull()
+        if (state.settings.teamId) await refreshAdminPanel()
         render()
       }
       if (event === 'SIGNED_OUT') render()
@@ -2238,7 +2330,7 @@ async function boot() {
       await sync.ensureSession(state.settings, { timeoutMs: 8000 })
     }
     await tryPull()
-    if (state.settings.role === 'admin' && state.settings.teamId) await refreshAdminPanel()
+    if (state.settings.teamId) await refreshAdminPanel()
     render()
   } catch (e) {
     console.error(e)
