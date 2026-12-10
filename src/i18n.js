@@ -272,7 +272,15 @@ export const STRINGS = {
     notSignedIn: 'Not signed in',
     roleLocal: 'Local',
     refresh: 'Refresh',
-    noTeamMembersYet: 'No team members found yet.'
+    noTeamMembersYet: 'No team members found yet.',
+    loginStatus: 'Login status',
+    signedInAs: 'Signed in as {email}',
+    signedInOnDevice: 'Signed in on this device (no email linked)',
+    loginOptions: 'Sign in / manage login',
+    loginInstructions: 'Enter your email below, choose Send login link, then open the email link on this device to sign in.',
+    linkAccountHint: 'This device is signed in without an email. Enter your email and send a login link to connect this account for future sign-ins.',
+    teamMembersHelp: 'Your team members and their roles. Admins can change roles and invite new members.',
+    adminOnlyRoleHelp: 'Only team admins can change roles or invite people. Ask a current admin to grant you the admin role.'
   },
   es: {
     appName: 'CUPC Alabanza',
@@ -547,7 +555,15 @@ export const STRINGS = {
     notSignedIn: 'Sin iniciar sesión',
     roleLocal: 'Local',
     refresh: 'Actualizar',
-    noTeamMembersYet: 'Aún no hay miembros del equipo.'
+    noTeamMembersYet: 'Aún no hay miembros del equipo.',
+    loginStatus: 'Estado de acceso',
+    signedInAs: 'Sesión iniciada como {email}',
+    signedInOnDevice: 'Sesión iniciada en este dispositivo (sin correo vinculado)',
+    loginOptions: 'Iniciar sesión / administrar acceso',
+    loginInstructions: 'Escribe tu correo, elige Enviar enlace de acceso y abre el enlace del correo en este dispositivo para iniciar sesión.',
+    linkAccountHint: 'Este dispositivo tiene una sesión sin correo. Escribe tu correo y envía un enlace para vincular esta cuenta y poder volver a iniciar sesión.',
+    teamMembersHelp: 'Miembros del equipo y sus roles. Los administradores pueden cambiar roles e invitar a otras personas.',
+    adminOnlyRoleHelp: 'Solo los administradores del equipo pueden cambiar roles o invitar. Pide a un administrador que te asigne ese rol.'
   }
 }
 

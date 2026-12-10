@@ -1697,14 +1697,19 @@ function profileRoleBadge(s) {
 
 function profileCard() {
   const s = state.settings
-  const accountLine = s.userEmail || (s.userId ? t('deviceAccount') : t('notSignedIn'))
+  const accountLine = s.userId
+    ? (s.userEmail ? t('signedInAs', { email: s.userEmail }) : t('signedInOnDevice'))
+    : t('notSignedIn')
   return h('div', { class: 'card profile-card' },
     h('div', { class: 'row spread' },
       h('h3', {}, t('myProfile')),
       h('span', { class: 'chip profile-role-chip' }, profileRoleBadge(s))
     ),
     h('div', { class: 'profile-name list-title' }, s.displayName || t('noNameSet')),
-    h('div', { class: 'meta' }, accountLine),
+    h('div', { class: 'meta profile-login-status' }, h('strong', {}, t('loginStatus') + ': '), accountLine),
+    h('div', { class: 'actions', style: { marginTop: '8px' } },
+      h('button', { class: 'btn secondary', type: 'button', onclick: () => { state.teamSyncOpen = true; render() } }, t('loginOptions'))
+    ),
     s.teamId
       ? h('div', { class: 'profile-team' },
         h('p', { class: 'help team-membership' }, membershipLabel(s)),
@@ -1843,8 +1848,10 @@ function teamSection() {
           } finally { state.adminLoading = false; render() }
         } }, t('refresh'))
       ),
+      h('p', { class: 'help' }, t('teamMembersHelp')),
       ...memberRows
     ),
+    !isAdmin ? h('p', { class: 'help admin-role-help' }, t('adminOnlyRoleHelp')) : null,
 
     isAdmin ? h('div', { class: 'admin-controls' },
       h('h3', { style: { marginTop: '16px' } }, t('addTeamMember')),
@@ -2023,11 +2030,10 @@ function pageSettings() {
       ),
       h('hr', { class: 'sep' }),
       h('h3', {}, t('backupLogin')),
-      h('p', { class: 'help' }, t('backupLoginHint')),
+      h('p', { class: 'help' }, t(state.settings.userId ? 'linkAccountHint' : 'loginInstructions')),
       h('div', { class: 'field' }, h('label', {}, t('magicLink')), email),
       h('button', { class: 'btn secondary', type: 'button', onclick: async () => {
         s.displayName = name.value.trim()
-        s.userEmail = email.value.trim()
         await persistSettings()
         try {
           await sync.sendMagicLink(s, email.value.trim(), `${location.origin}${BASE}`)
