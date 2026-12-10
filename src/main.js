@@ -28,6 +28,10 @@ const state = {
   syncBusy: false,
   adminState: null,
   adminMembers: [],
+  adminInvites: [],
+  latestInvite: null,
+  inviteDraftName: '',
+  inviteDraftRole: 'viewer',
   revealedEditorCode: '',
   online: navigator.onLine,
   importPreview: null,
@@ -41,7 +45,10 @@ let toastTimer = 0
 
 const t = (key, vars) => tr(state.settings.uiLang || 'en', key, vars)
 const songsById = () => Object.fromEntries(state.songs.map((s) => [s.id, s]))
-const canEdit = () => !sync.isConfigured(state.settings) || state.settings.role === 'admin' || state.settings.canEdit
+const isLocalMode = () => !sync.isConfigured(state.settings) || !state.settings.teamId
+const canEditLibrary = () => isLocalMode() || state.settings.role === 'admin' || !!state.settings.canEdit
+const canBuildServices = () => canEditLibrary() || state.settings.viewersCanBuild !== false
+const canDeleteService = (svc) => canEditLibrary() || (canBuildServices() && !!svc?.createdBy && !!state.settings.userId && svc.createdBy === state.settings.userId)
 const byId = (list, id) => list.find((x) => x.id === id)
 
 function toast(msg) {
@@ -86,6 +93,8 @@ function applyMembership(data, session) {
   if (data?.role) s.role = data.role
   if (data?.can_edit != null) s.canEdit = !!data.can_edit || data.role === 'admin'
   else if (data?.role === 'admin') s.canEdit = true
+  if (data?.viewers_can_build_services != null) s.viewersCanBuild = !!data.viewers_can_build_services
+  if (data?.display_name && !s.displayName) s.displayName = data.display_name
   if (session?.user?.id) s.userId = session.user.id
   if (session?.user?.email) s.userEmail = session.user.email
 }
@@ -94,6 +103,13 @@ function membershipLabel(settings = state.settings) {
   if (!settings.teamId) return ''
   const role = settings.role === 'admin' ? 'admin' : 'member'
   return t('alreadyOnTeam', { name: 'CUPC Mississauga Worship', role })
+}
+
+function membershipPermissionNote(settings = state.settings) {
+  if (!settings.teamId) return ''
+  if (settings.role === 'admin') return t('adminBadge')
+  if (settings.canEdit) return t('editorBadge')
+  return settings.viewersCanBuild !== false ? t('viewerCanBuildBadge') : t('viewerStrictBadge')
 }
 
 
@@ -109,7 +125,7 @@ async function saveSong(song, { silent = false, fromSeed = false } = {}) {
   if (i >= 0) state.songs[i] = song
   else state.songs.unshift(song)
   await db.putOne('songs', song)
-  if (sync.isConfigured(state.settings) && canEdit()) {
+  if (sync.isConfigured(state.settings) && state.settings.teamId && canEditLibrary()) {
     try { await sync.pushSong(state.settings, song) } catch (e) { console.warn(e) }
   }
   if (!silent) toast(t('saved'))
@@ -119,18 +135,20 @@ async function saveSong(song, { silent = false, fromSeed = false } = {}) {
 async function saveService(service, { silent = false } = {}) {
   service.updatedAt = db.nowIso()
   if (!service.createdAt) service.createdAt = service.updatedAt
+  if (!service.createdBy && state.settings.userId) service.createdBy = state.settings.userId
   const i = state.services.findIndex((s) => s.id === service.id)
   if (i >= 0) state.services[i] = service
   else state.services.unshift(service)
   await db.putOne('services', service)
-  if (sync.isConfigured(state.settings) && canEdit()) {
-    try { await sync.pushService(state.settings, service) } catch (e) { console.warn(e) }
+  if (sync.isConfigured(state.settings) && state.settings.teamId && canBuildServices()) {
+    try { await sync.pushService(state.settings, service) } catch (e) { console.warn(e); syncToast(e) }
   }
   if (!silent) toast(t('saved'))
   render()
 }
 
 async function removeSong(id) {
+  if (!canEditLibrary()) { toast(t('adminOnly')); return }
   if (!confirm(t('confirmDelete'))) return
   state.songs = state.songs.filter((s) => s.id !== id)
   for (const svc of state.services) {
@@ -138,13 +156,13 @@ async function removeSong(id) {
     svc.items = (svc.items || []).filter((it) => it.songId !== id)
     if (svc.items.length !== before) {
       await db.putOne('services', svc)
-      if (sync.isConfigured(state.settings) && canEdit()) {
+      if (sync.isConfigured(state.settings) && state.settings.teamId && canEditLibrary()) {
         try { await sync.pushService(state.settings, svc) } catch (e) { console.warn(e) }
       }
     }
   }
   await db.deleteOne('songs', id)
-  if (sync.isConfigured(state.settings)) {
+  if (sync.isConfigured(state.settings) && state.settings.teamId && canEditLibrary()) {
     try { await sync.removeSongRemote(state.settings, id) } catch (e) { console.warn(e) }
   }
   go('/songs')
@@ -152,11 +170,13 @@ async function removeSong(id) {
 }
 
 async function removeService(id) {
+  const svc = byId(state.services, id)
+  if (!svc || !canDeleteService(svc)) { toast(t('adminOnly')); return }
   if (!confirm(t('confirmDelete'))) return
   state.services = state.services.filter((s) => s.id !== id)
   await db.deleteOne('services', id)
-  if (sync.isConfigured(state.settings)) {
-    try { await sync.removeServiceRemote(state.settings, id) } catch (e) { console.warn(e) }
+  if (sync.isConfigured(state.settings) && state.settings.teamId) {
+    try { await sync.removeServiceRemote(state.settings, id) } catch (e) { console.warn(e); syncToast(e) }
   }
   go('/services')
 }
@@ -343,7 +363,7 @@ function pageServices() {
   const page = h('div', { class: 'page' },
     h('div', { class: 'page-head' }, h('h2', {}, t('services'))),
     h('div', { class: 'fab-row' },
-      canEdit() ? h('button', { class: 'btn peach', type: 'button', onclick: () => go('/services/new') }, '+ ' + t('newService')) : null
+      canBuildServices() ? h('button', { class: 'btn peach', type: 'button', onclick: () => go('/services/new') }, '+ ' + t('newService')) : null
     ),
     search,
     listHost
@@ -367,8 +387,8 @@ function pageServiceDetail(id) {
     ),
     h('div', { class: 'actions' },
       h('button', { class: 'btn peach', onclick: () => go('/services/' + svc.id + '/stage') }, t('stage')),
-      canEdit() ? h('button', { class: 'btn secondary', onclick: () => go('/services/' + svc.id + '/edit') }, t('edit')) : null,
-      canEdit() ? h('button', { class: 'btn secondary', onclick: () => duplicateService(svc) }, t('duplicate')) : null,
+      canBuildServices() ? h('button', { class: 'btn secondary', onclick: () => go('/services/' + svc.id + '/edit') }, t('edit')) : null,
+      canBuildServices() ? h('button', { class: 'btn secondary', onclick: () => duplicateService(svc) }, t('duplicate')) : null,
       h('button', { class: 'btn secondary', onclick: () => go('/services/' + svc.id + '/print') }, t('exportPdf')),
       h('button', { class: 'btn secondary', onclick: () => shareService(svc) }, t('share')),
       h('button', { class: 'btn secondary', onclick: () => copyServiceText(svc) }, t('whatsapp'))
@@ -397,11 +417,11 @@ function pageServiceDetail(id) {
         : h('div', { class: 'card' }, ...body)
     )
   })
-  if (canEdit()) {
+  if (canBuildServices() || canDeleteService(svc)) {
     page.append(
       h('div', { class: 'actions' },
-        h('button', { class: 'btn', onclick: () => openAddSong(svc) }, '+ ' + t('addSong')),
-        h('button', { class: 'btn danger', onclick: () => removeService(svc.id) }, t('delete'))
+        canBuildServices() ? h('button', { class: 'btn', onclick: () => openAddSong(svc) }, '+ ' + t('addSong')) : null,
+        canDeleteService(svc) ? h('button', { class: 'btn danger', onclick: () => removeService(svc.id) }, t('delete')) : null
       )
     )
   }
@@ -433,7 +453,7 @@ function openAddSong(svc) {
     h('div', { class: 'sheet' },
       h('h3', {}, t('fromLibrary')),
       qBox, list,
-      canEdit() ? h('button', { class: 'btn block', style: { marginTop: '12px' }, onclick: () => { overlay.remove(); go('/songs/new?svc=' + svc.id) } }, t('pasteNew')) : null,
+      canEditLibrary() ? h('button', { class: 'btn block', style: { marginTop: '12px' }, onclick: () => { overlay.remove(); go('/songs/new?svc=' + svc.id) } }, t('pasteNew')) : null,
       h('button', { class: 'btn ghost block', onclick: () => overlay.remove() }, t('close'))
     )
   )
@@ -446,6 +466,7 @@ async function duplicateService(svc) {
     id: db.uid('service'),
     name: svc.name + ' (copy)',
     date: new Date().toISOString().slice(0, 10),
+    createdBy: state.settings.userId || '',
     createdAt: db.nowIso(),
     updatedAt: db.nowIso()
   }
@@ -473,6 +494,17 @@ async function copyServiceText(svc) {
 
 function pageServiceEdit(id) {
   const isNew = id === 'new'
+  if (!canBuildServices()) {
+    return shell(
+      h('div', { class: 'page' },
+        h('div', { class: 'empty' },
+          h('p', {}, t('viewOnlyServicesHint')),
+          h('button', { class: 'btn secondary', type: 'button', onclick: () => go(isNew ? '/services' : '/services/' + id) }, t('close'))
+        )
+      ),
+      { title: isNew ? t('newService') : t('edit') }
+    )
+  }
   const presetDate = isNew && /^\d{4}-\d{2}-\d{2}$/.test(parseHash().query.date || '') ? parseHash().query.date : ''
   const svc = isNew
     ? normalizeService({ id: db.uid('service'), name: '', date: presetDate || new Date().toISOString().slice(0, 10), type: 'service', leader: '', notes: '', items: [], createdAt: db.nowIso() })
@@ -616,8 +648,8 @@ function pageSongs() {
       search,
       h('div', { class: 'songs-toolbar-row' },
         h('div', { class: 'fab-row' },
-          canEdit() ? h('button', { class: 'btn peach', type: 'button', onclick: () => go('/songs/new') }, '+ ' + t('newSong')) : null,
-          canEdit() ? h('button', { class: 'btn secondary', type: 'button', onclick: () => go('/import') }, t('import')) : null
+          canEditLibrary() ? h('button', { class: 'btn peach', type: 'button', onclick: () => go('/songs/new') }, '+ ' + t('newSong')) : null,
+          canEditLibrary() ? h('button', { class: 'btn secondary', type: 'button', onclick: () => go('/import') }, t('import')) : null
         ),
         countEl
       )
@@ -750,9 +782,9 @@ function pageSongDetail(id) {
       )
     ),
     lyricsHost,
-    canEdit() ? setOriginalKeyCard(song) : null,
+    canEditLibrary() ? setOriginalKeyCard(song) : null,
     h('div', { class: 'actions' },
-      canEdit() ? h('button', { class: 'btn secondary', onclick: () => go('/songs/' + song.id + '/edit') }, t('edit')) : null,
+      canEditLibrary() ? h('button', { class: 'btn secondary', onclick: () => go('/songs/' + song.id + '/edit') }, t('edit')) : null,
       h('button', { class: 'btn secondary', type: 'button', onclick: async () => {
         const from = song.originalKey || ''
         const steps = from && target ? stepsBetween(from, target) : 0
@@ -761,7 +793,7 @@ function pageSongDetail(id) {
         await copyText(text ? text + '\n' : '')
         toast(t('copied'))
       } }, t('copyText')),
-      canEdit() ? h('button', { class: 'btn danger', onclick: () => removeSong(song.id) }, t('delete')) : null
+      canEditLibrary() ? h('button', { class: 'btn danger', onclick: () => removeSong(song.id) }, t('delete')) : null
     ),
     song.notes ? h('p', { class: 'help' }, song.notes) : null
   )
@@ -808,9 +840,25 @@ function setOriginalKeyCard(song) {
   )
 }
 
-function pageSongEdit(id) {
+function viewOnlyLibraryPage(title) {
+  return shell(
+    h('div', { class: 'page' },
+      h('div', { class: 'empty' },
+        h('h2', {}, t('viewOnlySongsTitle')),
+        h('p', { class: 'meta' }, t('viewOnlySongsHint')),
+        h('div', { class: 'actions', style: { justifyContent: 'center', marginTop: '14px' } },
+          h('button', { class: 'btn secondary', type: 'button', onclick: () => go('/songs') }, t('backToSongs')),
+          canBuildServices() ? h('button', { class: 'btn peach', type: 'button', onclick: () => go('/services/new') }, '+ ' + t('newService')) : null
+        )
+      )
+    ),
+    { title }
+  )
+}
 
+function pageSongEdit(id) {
   const isNew = id === 'new'
+  if (!canEditLibrary()) return viewOnlyLibraryPage(isNew ? t('newSong') : t('edit'))
   const existing = isNew ? null : byId(state.songs, id)
   if (!isNew && !existing) return notFoundPage()
   const song = existing ? structuredClone(existing) : {
@@ -1074,6 +1122,7 @@ function findSongByTitle(title) {
 }
 
 function pageImport() {
+  if (!canEditLibrary()) return viewOnlyLibraryPage(t('import'))
   const ta = h('textarea', { 'data-field': 'import-paste', placeholder: t('importPasteHint') })
   const preview = h('div')
   const fileInput = h('input', { type: 'file', accept: '.pdf,.docx,.txt,.md,.json,text/plain,application/pdf,application/json', multiple: true, style: { display: 'none' } })
@@ -1348,7 +1397,7 @@ function pagePrint(id) {
 
 async function persistMembers() {
   await db.setMeta('members', state.members)
-  if (sync.isConfigured(state.settings) && canEdit()) {
+  if (sync.isConfigured(state.settings) && state.settings.teamId && canEditLibrary()) {
     for (const m of state.members) {
       try { await sync.pushMember(state.settings, m) } catch (e) { console.warn(e) }
     }
@@ -1357,7 +1406,7 @@ async function persistMembers() {
 
 async function persistScheduleMeta() {
   await db.setMeta('scheduleMeta', state.scheduleMeta)
-  if (sync.isConfigured(state.settings) && canEdit()) {
+  if (sync.isConfigured(state.settings) && state.settings.teamId && canEditLibrary()) {
     for (const [month, meta] of Object.entries(state.scheduleMeta || {})) {
       try { await sync.pushScheduleMeta(state.settings, month, meta) } catch (e) { console.warn(e) }
     }
@@ -1385,7 +1434,7 @@ function openDaySheet(iso) {
   picker.append(h('div', { class: 'sheet day-sheet' },
     h('h3', {}, formatDayHeading(iso, state.settings.uiLang)),
     ...items,
-    canEdit() ? h('button', { class: 'btn block', type: 'button', style: { marginTop: '8px' }, onclick: () => go('/services/new?date=' + iso) }, '+ ' + t('newServiceOnDate')) : null,
+    canBuildServices() ? h('button', { class: 'btn block', type: 'button', style: { marginTop: '8px' }, onclick: () => go('/services/new?date=' + iso) }, '+ ' + t('newServiceOnDate')) : null,
     h('button', { class: 'btn ghost block', type: 'button', onclick: () => picker.remove() }, t('close'))
   ))
   document.getElementById('app').append(attachPickerDismiss(picker))
@@ -1397,9 +1446,11 @@ function pageSchedule() {
   const view = q.view === 'calendar' ? 'calendar' : 'cards'
   const meta = state.scheduleMeta[month] || { practiceNotes: '', banner: '' }
   const list = servicesForMonth(state.services, month)
-  const practice = h('input', { class: 'sched-practice', 'data-field': 'sched-practice', value: meta.practiceNotes || '', placeholder: t('practiceNotes') })
-  const banner = h('input', { class: 'sched-banner-input', 'data-field': 'sched-banner', value: meta.banner || '', placeholder: t('eventBanner') })
+  const editable = canEditLibrary()
+  const practice = h('input', { class: 'sched-practice', 'data-field': 'sched-practice', value: meta.practiceNotes || '', placeholder: t('practiceNotes'), disabled: !editable, readOnly: !editable })
+  const banner = h('input', { class: 'sched-banner-input', 'data-field': 'sched-banner', value: meta.banner || '', placeholder: t('eventBanner'), disabled: !editable, readOnly: !editable })
   const saveMeta = async () => {
+    if (!canEditLibrary()) return
     state.scheduleMeta[month] = { practiceNotes: practice.value, banner: banner.value }
     await persistScheduleMeta()
   }
@@ -1428,9 +1479,9 @@ function pageSchedule() {
       h('button', { type: 'button', class: view === 'cards' ? 'on' : '', onclick: () => go(scheduleHref(month, 'cards'), { replace: true }) }, t('viewCards')),
       h('button', { type: 'button', class: view === 'calendar' ? 'on' : '', onclick: () => go(scheduleHref(month, 'calendar'), { replace: true }) }, t('viewCalendar'))
     ),
-    h('div', { class: 'sched-meta' }, practice, banner),
+    (editable || meta.practiceNotes || meta.banner) ? h('div', { class: 'sched-meta' }, practice, banner) : null,
     h('div', { class: 'actions' },
-      canEdit() ? h('button', { class: 'btn peach', onclick: () => go('/services/new') }, '+ ' + t('newService')) : null,
+      canBuildServices() ? h('button', { class: 'btn peach', onclick: () => go('/services/new') }, '+ ' + t('newService')) : null,
       h('button', { class: 'btn secondary', onclick: () => go('/schedule/print?month=' + month) }, t('printSchedule'))
     ),
     body
@@ -1529,6 +1580,53 @@ async function shareScheduleImage(node, zoomEl) {
 }
 
 
+function inviteUrlForToken(token, displayName = '') {
+  const q = new URLSearchParams()
+  q.set('invite', token)
+  if (displayName) q.set('name', displayName)
+  return `${location.origin}${BASE}#/settings?${q.toString()}`
+}
+
+function joinUrlForCode(code) {
+  return `${location.origin}${BASE}#/settings?join=${encodeURIComponent(code || 'CUPC-ALABANZA')}`
+}
+
+function memberRoleValue(m) {
+  if (m?.role === 'admin') return 'admin'
+  return m?.can_edit ? 'editor' : 'viewer'
+}
+
+function roleLabelForKey(roleKey) {
+  if (roleKey === 'admin') return t('roleAdmin')
+  if (roleKey === 'editor') return t('roleEditor')
+  return state.settings.viewersCanBuild !== false ? t('roleViewerOption') : t('roleViewerStrictOption')
+}
+
+async function copyInviteLink(url) {
+  await copyText(url)
+  toast(t('copied'))
+}
+
+async function submitInvite(token, nameOverride) {
+  if (state.syncBusy) return
+  const s = state.settings
+  const nameEl = document.querySelector('input[placeholder="' + t('displayName') + '"]')
+  s.displayName = (nameOverride != null ? nameOverride : (nameEl?.value || s.displayName || '')).trim()
+  await persistSettings()
+  state.syncBusy = true
+  render()
+  try {
+    const data = await sync.acceptTeamInvite(s, token, s.displayName)
+    applyMembership(data, data?.session)
+    await persistSettings()
+    replaceHashSilent('/settings')
+    toast(t('join'))
+    await tryPull()
+    if (s.role === 'admin') await refreshAdminPanel()
+  } catch (e) { syncToast(e) }
+  finally { state.syncBusy = false; render() }
+}
+
 async function submitJoin(editorValue) {
   if (state.syncBusy) return
   const s = state.settings
@@ -1556,7 +1654,16 @@ async function refreshAdminPanel() {
   if (state.settings.role !== 'admin' || !state.settings.teamId) return
   try {
     state.adminState = await sync.loadAdminState(state.settings)
+    if (state.adminState?.viewers_can_build_services != null) {
+      state.settings.viewersCanBuild = !!state.adminState.viewers_can_build_services
+      await persistSettings()
+    }
     state.adminMembers = await sync.listTeamMembers(state.settings)
+    try {
+      state.adminInvites = await sync.listTeamInvites(state.settings)
+    } catch {
+      state.adminInvites = []
+    }
   } catch (e) {
     console.warn('admin panel', e)
   }
@@ -1565,41 +1672,65 @@ async function refreshAdminPanel() {
 function adminPanel() {
   const info = state.adminState || {}
   const members = state.adminMembers || []
+  const invites = state.adminInvites || []
   if (!info.join_code && !state.adminLoading && !state.adminTried) {
     state.adminLoading = true
     state.adminTried = true
     refreshAdminPanel().finally(() => { state.adminLoading = false; render() })
   }
   const revealed = state.revealedEditorCode
+  const viewersBuild = state.settings.viewersCanBuild !== false
+  const joinCode = info.join_code || state.settings.joinCode || 'CUPC-ALABANZA'
+
+  const inviteName = h('input', {
+    'data-field': 'invite-name',
+    value: state.inviteDraftName || '',
+    placeholder: t('displayName')
+  })
+  inviteName.addEventListener('input', () => { state.inviteDraftName = inviteName.value })
+
+  const inviteRole = h('select', { 'data-field': 'invite-role', class: 'role-select' },
+    h('option', { value: 'viewer', selected: (state.inviteDraftRole || 'viewer') === 'viewer' }, viewersBuild ? t('roleViewerOption') : t('roleViewerStrictOption')),
+    h('option', { value: 'editor', selected: state.inviteDraftRole === 'editor' }, t('roleEditorOption')),
+    h('option', { value: 'admin', selected: state.inviteDraftRole === 'admin' }, t('roleAdminOption'))
+  )
+  inviteRole.addEventListener('change', () => { state.inviteDraftRole = inviteRole.value })
+
+  const latest = state.latestInvite
+  const latestUrl = latest?.token ? inviteUrlForToken(latest.token, latest.display_name) : ''
+
   return h('div', { class: 'admin-panel', style: { marginTop: '20px' } },
     h('hr', { class: 'sep' }),
     h('h3', {}, t('teamCodes')),
     h('div', { class: 'field' },
       h('label', {}, t('teamJoinCode')),
-      h('p', { class: 'help team-join-code' }, info.join_code || state.settings.joinCode || 'CUPC-ALABANZA')
+      h('p', { class: 'help team-join-code' }, joinCode)
     ),
-    h('button', { class: 'btn secondary', disabled: !!state.syncBusy, onclick: async () => {
-      if (state.syncBusy) return
-      if (!confirm(t('rotateJoin') + '?')) return
-      state.syncBusy = true; render()
-      try {
-        const data = await sync.rotateJoinCode(state.settings)
-        if (data?.join_code) {
-          state.settings.joinCode = data.join_code
-          if (state.adminState) state.adminState.join_code = data.join_code
-          await persistSettings()
-          toast(t('codeRotated'))
-        }
-      } catch (e) { syncToast(e) }
-      finally { state.syncBusy = false; render() }
-    } }, t('rotateJoin')),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(joinUrlForCode(joinCode)) }, t('copyViewOnlyLink')),
+      h('button', { class: 'btn secondary', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+        if (state.syncBusy) return
+        if (!confirm(t('rotateJoin') + '?')) return
+        state.syncBusy = true; render()
+        try {
+          const data = await sync.rotateJoinCode(state.settings)
+          if (data?.join_code) {
+            state.settings.joinCode = data.join_code
+            if (state.adminState) state.adminState.join_code = data.join_code
+            await persistSettings()
+            toast(t('codeRotated'))
+          }
+        } catch (e) { syncToast(e) }
+        finally { state.syncBusy = false; render() }
+      } }, t('rotateJoin'))
+    ),
     h('p', { class: 'help', style: { marginTop: '12px' } }, info.has_editor_code ? t('leaderCodeSet') : t('leaderCodeUnset')),
     revealed ? h('div', { class: 'field' },
       h('label', {}, t('newLeaderCode')),
       h('p', { class: 'help new-leader-code' }, revealed),
-      h('button', { class: 'btn secondary', onclick: async () => { await copyText(revealed); toast(t('copied')) } }, t('copyCode'))
+      h('button', { class: 'btn secondary', type: 'button', onclick: async () => { await copyText(revealed); toast(t('copied')) } }, t('copyCode'))
     ) : null,
-    h('button', { class: 'btn', disabled: !!state.syncBusy, onclick: async () => {
+    h('button', { class: 'btn', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
       if (state.syncBusy) return
       state.syncBusy = true; render()
       try {
@@ -1610,32 +1741,151 @@ function adminPanel() {
       } catch (e) { syncToast(e) }
       finally { state.syncBusy = false; render() }
     } }, t('rotateLeader')),
-    h('h3', { style: { marginTop: '20px' } }, t('teamMembersAdmin')),
-    ...members.map((m) => h('div', { class: 'row member-row', style: { marginTop: '8px' } },
+
+    h('h3', { style: { marginTop: '20px' } }, t('teamPermissions')),
+    h('label', { class: 'perm-toggle card' },
+      h('input', {
+        type: 'checkbox',
+        'data-field': 'allow-viewers-build',
+        checked: viewersBuild,
+        disabled: !!state.syncBusy,
+        onchange: async (e) => {
+          const next = !!e.target.checked
+          state.syncBusy = true; render()
+          try {
+            const data = await sync.setTeamViewerBuild(state.settings, next)
+            const val = data?.viewers_can_build_services ?? next
+            state.settings.viewersCanBuild = !!val
+            if (state.adminState) state.adminState.viewers_can_build_services = !!val
+            await persistSettings()
+            toast(t('saved'))
+          } catch (err) { syncToast(err) }
+          finally { state.syncBusy = false; render() }
+        }
+      }),
       h('div', { class: 'grow' },
-        h('div', {}, m.display_name || m.id),
-        h('div', { class: 'meta' }, m.role === 'admin' ? t('roleAdmin') : (m.can_edit ? t('editor') : t('viewOnly')))
+        h('div', { class: 'list-title' }, t('allowViewersBuild')),
+        h('div', { class: 'meta' }, t('allowViewersBuildHint'))
+      )
+    ),
+
+    h('h3', { style: { marginTop: '20px' } }, t('addTeamMember')),
+    h('p', { class: 'help' }, t('addTeamMemberHint')),
+    h('div', { class: 'card invite-form' },
+      h('div', { class: 'grid-2' },
+        h('div', { class: 'field' }, h('label', {}, t('displayName')), inviteName),
+        h('div', { class: 'field' }, h('label', {}, t('role')), inviteRole)
       ),
-      m.protected || m.id === state.settings.userId ? null : h('button', { class: 'btn ghost', onclick: async () => {
-        if (!confirm(t('removeMember') + '?')) return
-        try {
-          await sync.removeTeamMember(state.settings, m.id)
-          toast(t('memberRemoved'))
-          await refreshAdminPanel()
-          render()
-        } catch (e) { syncToast(e) }
-      } }, t('removeMember'))
-    ))
+      h('button', {
+        class: 'btn peach',
+        type: 'button',
+        'data-field': 'create-invite',
+        disabled: !!state.syncBusy,
+        onclick: async () => {
+          if (state.syncBusy) return
+          state.syncBusy = true; render()
+          try {
+            const inv = await sync.createTeamInvite(state.settings, state.inviteDraftName, state.inviteDraftRole || 'viewer')
+            state.latestInvite = inv
+            state.inviteDraftName = ''
+            state.inviteDraftRole = 'viewer'
+            toast(t('inviteCreated'))
+            await refreshAdminPanel()
+          } catch (e) { syncToast(e) }
+          finally { state.syncBusy = false; render() }
+        }
+      }, t('createInvite'))
+    ),
+    latestUrl ? h('div', { class: 'card invite-box' },
+      h('div', { class: 'list-title' }, latest.display_name || t('unnamedInvite'), ' ', h('span', { class: 'chip' }, t(latest.role === 'admin' ? 'roleAdminShort' : latest.role === 'editor' ? 'roleEditor' : 'roleViewer'))),
+      h('p', { class: 'help invite-url' }, latestUrl),
+      h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(latestUrl) }, t('copyInviteLink'))
+    ) : null,
+    invites.length ? h('div', { class: 'pending-invites' },
+      h('div', { class: 'meta', style: { marginTop: '10px', fontWeight: 700 } }, t('pendingInvites')),
+      ...invites.map((inv) => {
+        const url = inviteUrlForToken(inv.token, inv.display_name)
+        return h('div', { class: 'row member-row', style: { marginTop: '8px' } },
+          h('div', { class: 'grow' },
+            h('div', {}, inv.display_name || t('unnamedInvite')),
+            h('div', { class: 'meta' }, roleLabelForKey(inv.role))
+          ),
+          h('button', { class: 'btn secondary', type: 'button', onclick: () => copyInviteLink(url) }, t('copyInviteLink')),
+          h('button', { class: 'btn ghost', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+            try {
+              await sync.revokeTeamInvite(state.settings, inv.id)
+              if (state.latestInvite?.id === inv.id) state.latestInvite = null
+              toast(t('inviteRevoked'))
+              await refreshAdminPanel()
+              render()
+            } catch (e) { syncToast(e) }
+          } }, t('revokeInvite'))
+        )
+      })
+    ) : null,
+
+    h('h3', { style: { marginTop: '20px' } }, t('teamMembersAdmin')),
+    ...members.map((m) => {
+      const isSelf = m.id === state.settings.userId
+      const curRole = memberRoleValue(m)
+      const canManage = !m.protected && !isSelf
+      const roleSelect = canManage ? h('select', {
+        class: 'role-select',
+        'data-field': 'member-role-select',
+        'aria-label': `${t('role')} — ${m.display_name || m.id}`,
+        disabled: !!state.syncBusy,
+        onchange: async (e) => {
+          const next = e.target.value
+          if (next === curRole) return
+          state.syncBusy = true; render()
+          try {
+            await sync.setTeamMemberRole(state.settings, m.id, next)
+            toast(t('roleUpdated'))
+            await refreshAdminPanel()
+          } catch (err) {
+            syncToast(err)
+          } finally {
+            state.syncBusy = false
+            render()
+          }
+        }
+      },
+        h('option', { value: 'viewer', selected: curRole === 'viewer' }, t('roleViewer')),
+        h('option', { value: 'editor', selected: curRole === 'editor' }, t('roleEditor')),
+        h('option', { value: 'admin', selected: curRole === 'admin' }, t('roleAdminShort'))
+      ) : null
+
+      return h('div', { class: 'row member-row', style: { marginTop: '8px' } },
+        h('div', { class: 'grow' },
+          h('div', {}, m.display_name || m.id, isSelf ? h('span', { class: 'chip', style: { marginLeft: '6px' } }, t('youTag')) : null),
+          h('div', { class: 'meta' }, roleLabelForKey(curRole))
+        ),
+        roleSelect,
+        canManage ? h('button', { class: 'btn ghost', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+          if (!confirm(t('removeMember') + '?')) return
+          try {
+            await sync.removeTeamMember(state.settings, m.id)
+            toast(t('memberRemoved'))
+            await refreshAdminPanel()
+            render()
+          } catch (e) { syncToast(e) }
+        } }, t('removeMember')) : null
+      )
+    })
   )
 }
 
 function pageSettings() {
   const s = state.settings
+  const q = parseHash().query
+  const inviteToken = (q.invite || '').trim()
+  const joinParam = (q.join || '').trim()
+  const nameParam = (q.name || '').trim()
   const url = h('input', { 'data-field': 'settings-url', value: s.supabaseUrl || '', placeholder: 'https://xxxx.supabase.co', autocomplete: 'off' })
   const key = h('input', { 'data-field': 'settings-anon-key', value: s.supabaseAnonKey || '', placeholder: 'eyJ…', autocomplete: 'off' })
   const email = h('input', { type: 'email', 'data-field': 'settings-email', value: s.userEmail || '', placeholder: 'you@church.org' })
-  const join = h('input', { 'data-field': 'settings-join', value: s.joinCode || '', placeholder: 'CUPC-XXXX', autocomplete: 'off' })
-  const name = h('input', { 'data-field': 'settings-name', value: s.displayName || '', placeholder: t('displayName') })
+  const join = h('input', { 'data-field': 'settings-join', value: (!s.teamId && joinParam) ? joinParam : (s.joinCode || ''), placeholder: 'CUPC-XXXX', autocomplete: 'off' })
+  const name = h('input', { 'data-field': 'settings-name', value: s.displayName || nameParam || '', placeholder: t('displayName') })
   const editor = h('input', { class: 'editor-code', 'data-field': 'settings-editor', value: '', placeholder: 'CUPC-ED-…', autocomplete: 'off' })
 
   const page = h('div', { class: 'page' },
@@ -1669,12 +1919,34 @@ function pageSettings() {
     h('h3', {}, t('teamSync')),
     h('p', { class: 'help' }, t('joinHint')),
     h('p', { class: 'meta' }, sync.isConfigured(s) ? t('syncOn') : t('syncOff')),
+    inviteToken ? h('div', { class: 'card invite-box', style: { marginTop: '12px' } },
+      h('div', { class: 'list-title' }, t('inviteBannerTitle')),
+      h('p', { class: 'help' }, t('inviteBannerHint', { team: 'CUPC Mississauga Worship' })),
+      h('button', {
+        class: 'btn peach',
+        type: 'button',
+        'data-field': 'accept-invite',
+        disabled: !!state.syncBusy,
+        onclick: () => submitInvite(inviteToken, name.value)
+      }, state.syncBusy ? t('joining') : t('acceptInvite'))
+    ) : null,
     h('div', { class: 'field', style: { marginTop: '16px' } }, h('label', {}, t('displayName')), name),
     h('div', { class: 'field' }, h('label', {}, t('joinCode')), join),
     h('div', { class: 'field' }, h('label', {}, t('editorCode')), editor),
     h('p', { class: 'help' }, t('editorCodeHint')),
     s.teamId ? h('p', { class: 'help team-membership' }, membershipLabel(s)) : null,
-    h('button', { class: 'btn peach', type: 'button', disabled: !!state.syncBusy, onclick: () => submitJoin() }, state.syncBusy ? t('joining') : t('join')),
+    s.teamId ? h('p', { class: 'help team-role-note' }, membershipPermissionNote(s)) : null,
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn peach', type: 'button', disabled: !!state.syncBusy, onclick: () => submitJoin() }, state.syncBusy ? t('joining') : t('join')),
+      s.teamId ? h('button', { class: 'btn secondary', type: 'button', disabled: !!state.syncBusy, onclick: async () => {
+        state.syncBusy = true; render()
+        try {
+          await tryPull()
+          if (s.role === 'admin') await refreshAdminPanel()
+          toast(t('synced'))
+        } finally { state.syncBusy = false; render() }
+      } }, t('syncNow')) : null
+    ),
     h('hr', { class: 'sep' }),
     h('h3', {}, t('backupLogin')),
     h('p', { class: 'help' }, t('backupLoginHint')),
@@ -1696,7 +1968,13 @@ function pageSettings() {
       s.teamId = ''
       s.role = 'admin'
       s.canEdit = true
+      s.viewersCanBuild = true
       s.lastSync = null
+      state.adminState = null
+      state.adminMembers = []
+      state.adminInvites = []
+      state.latestInvite = null
+      state.adminTried = false
       await persistSettings()
       toast(t('signOut'))
       render()
@@ -1842,9 +2120,15 @@ async function tryPull() {
       state.settings.role = result.profile.role || state.settings.role
       state.settings.teamId = result.profile.team_id || state.settings.teamId
       state.settings.canEdit = !!result.profile.can_edit || result.profile.role === 'admin'
+      if (result.team?.viewers_can_build_services != null) {
+        state.settings.viewersCanBuild = !!result.team.viewers_can_build_services
+      }
       state.settings.userId = result.session?.user?.id || ''
       state.settings.userEmail = result.session?.user?.email || state.settings.userEmail
       state.settings.lastSync = db.nowIso()
+      await persistSettings()
+    } else if (result.team?.viewers_can_build_services != null) {
+      state.settings.viewersCanBuild = !!result.team.viewers_can_build_services
       await persistSettings()
     }
     if (result.songs?.length) {

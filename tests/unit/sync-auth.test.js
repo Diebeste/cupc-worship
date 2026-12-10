@@ -11,6 +11,11 @@ describe('formatSyncError', () => {
   it('maps join and editor code mistakes', () => {
     assert.equal(formatSyncError({ message: 'Unknown join code' }), 'unknownJoinCode')
     assert.equal(formatSyncError({ message: 'Unknown editor code' }), 'unknownEditorCode')
+    assert.equal(formatSyncError({ message: 'Unknown or expired invite' }), 'inviteInvalid')
+  })
+  it('maps role permission and missing schema RPC errors', () => {
+    assert.equal(formatSyncError({ message: 'You cannot change your own role' }), 'adminOnly')
+    assert.equal(formatSyncError({ message: 'Could not find the function public.set_team_member_role' }), 'schemaUpdateNeeded')
   })
   it('maps disabled anonymous sign-in', () => {
     assert.equal(formatSyncError({ message: 'Anonymous sign-ins are disabled' }), 'anonSignInOff')

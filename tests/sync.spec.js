@@ -185,3 +185,117 @@ test('permission-denied style errors show a friendly toast, not raw Postgres', a
   await expect(page.locator('.toast')).toHaveText(FRIENDLY)
   await expect(page.getByText('permission denied for function')).toHaveCount(0)
 })
+
+test('admin can assign member roles, toggle viewer service building, and create view-only invites', async ({ page }) => {
+  const session = makeSession()
+  const profile = { id: USER_ID, team_id: TEAM_ID, role: 'admin', can_edit: true, display_name: 'Brandon' }
+  const members = [
+    { id: USER_ID, display_name: 'Brandon', role: 'admin', can_edit: true, protected: true },
+    { id: '22222222-2222-2222-2222-222222222222', display_name: 'Kathy', role: 'member', can_edit: false, protected: false }
+  ]
+  const invites = []
+  let viewersCanBuild = true
+
+  await page.addInitScript((sess) => {
+    localStorage.setItem('sb-jpiwwwzozivkdgajiltm-auth-token', JSON.stringify(sess))
+  }, session)
+
+  await page.route(SUPA, async (route) => {
+    const req = route.request()
+    const url = req.url()
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors() })
+    if (url.includes('/auth/v1/user')) return route.fulfill({ status: 200, json: session.user, headers: cors() })
+    if (url.includes('/auth/v1/token')) return route.fulfill({ status: 200, json: session, headers: cors() })
+    if (url.includes('/rest/v1/profiles')) return route.fulfill({ status: 200, json: [profile], headers: cors() })
+    if (url.includes('/rest/v1/teams')) return route.fulfill({ status: 200, json: [{ id: TEAM_ID, name: 'CUPC Mississauga Worship', viewers_can_build_services: viewersCanBuild }], headers: cors() })
+    if (url.includes('/rest/v1/rpc/team_admin_state')) {
+      return route.fulfill({ status: 200, json: { team_id: TEAM_ID, name: 'CUPC Mississauga Worship', join_code: 'CUPC-ALABANZA', has_editor_code: true, viewers_can_build_services: viewersCanBuild }, headers: cors() })
+    }
+    if (url.includes('/rest/v1/rpc/list_team_members')) return route.fulfill({ status: 200, json: members, headers: cors() })
+    if (url.includes('/rest/v1/rpc/list_team_invites')) return route.fulfill({ status: 200, json: invites, headers: cors() })
+    if (url.includes('/rest/v1/rpc/set_team_member_role')) {
+      const body = req.postDataJSON()
+      const m = members.find((x) => x.id === body.p_user_id)
+      if (m) {
+        m.role = body.p_role === 'admin' ? 'admin' : 'member'
+        m.can_edit = body.p_role === 'admin' || body.p_role === 'editor'
+      }
+      return route.fulfill({ status: 200, json: { id: body.p_user_id, role: m?.role, can_edit: m?.can_edit }, headers: cors() })
+    }
+    if (url.includes('/rest/v1/rpc/set_team_viewer_build')) {
+      const body = req.postDataJSON()
+      viewersCanBuild = !!body.p_enabled
+      return route.fulfill({ status: 200, json: { viewers_can_build_services: viewersCanBuild }, headers: cors() })
+    }
+    if (url.includes('/rest/v1/rpc/create_team_invite')) {
+      const body = req.postDataJSON()
+      const inv = { id: 'inv-1', token: 'CUPC-INV-TEST1234', display_name: body.p_display_name || '', role: body.p_role || 'viewer', created_at: new Date().toISOString() }
+      invites.unshift(inv)
+      return route.fulfill({ status: 200, json: inv, headers: cors() })
+    }
+    if (/\/rest\/v1\//.test(url)) return route.fulfill({ status: 200, json: [], headers: cors() })
+    return route.fulfill({ status: 200, json: {}, headers: cors() })
+  })
+
+  await waitReady(page)
+  const roleSelect = page.locator('[data-field="member-role-select"]').first()
+  await expect(roleSelect).toHaveValue('viewer', { timeout: 15_000 })
+  await roleSelect.selectOption('editor')
+  await expect(page.locator('.toast')).toContainText('Role updated')
+  await expect(roleSelect).toHaveValue('editor')
+
+  await page.locator('[data-field="invite-name"]').fill('Sarah')
+  await expect(page.locator('[data-field="invite-role"]')).toHaveValue('viewer')
+  await page.locator('[data-field="create-invite"]').click()
+  await expect(page.locator('.invite-url')).toContainText('invite=CUPC-INV-TEST1234')
+
+  const toggle = page.locator('[data-field="allow-viewers-build"]')
+  await expect(toggle).toBeChecked()
+  await toggle.click()
+  await expect(toggle).not.toBeChecked()
+})
+
+test('viewer can build a service while song library remains view-only', async ({ page }) => {
+  const session = makeSession()
+  const profile = { id: USER_ID, team_id: TEAM_ID, role: 'member', can_edit: false, display_name: 'Kathy' }
+  const pushedServices = []
+
+  await page.addInitScript((sess) => {
+    localStorage.setItem('sb-jpiwwwzozivkdgajiltm-auth-token', JSON.stringify(sess))
+  }, session)
+
+  await page.route(SUPA, async (route) => {
+    const req = route.request()
+    const url = req.url()
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors() })
+    if (url.includes('/auth/v1/user')) return route.fulfill({ status: 200, json: session.user, headers: cors() })
+    if (url.includes('/auth/v1/token')) return route.fulfill({ status: 200, json: session, headers: cors() })
+    if (url.includes('/rest/v1/profiles')) return route.fulfill({ status: 200, json: [profile], headers: cors() })
+    if (url.includes('/rest/v1/teams')) return route.fulfill({ status: 200, json: [{ id: TEAM_ID, name: 'CUPC Mississauga Worship', viewers_can_build_services: true }], headers: cors() })
+    if (url.includes('/rest/v1/services') && req.method() === 'POST') {
+      pushedServices.push(req.postDataJSON())
+      return route.fulfill({ status: 201, json: [], headers: cors() })
+    }
+    if (/\/rest\/v1\//.test(url)) return route.fulfill({ status: 200, json: [], headers: cors() })
+    return route.fulfill({ status: 200, json: {}, headers: cors() })
+  })
+
+  await waitReady(page)
+  await expect(page.locator('.team-role-note')).toContainText('build services', { timeout: 15_000 })
+
+  // Song library is view-only
+  await page.goto('./#/songs')
+  await expect(page.getByRole('button', { name: '+ New song' })).toHaveCount(0)
+  await page.goto('./#/songs/new')
+  await expect(page.getByRole('heading', { name: 'View-only song library' })).toBeVisible()
+
+  // Viewer can build a new service
+  await page.goto('./#/services')
+  await page.getByRole('button', { name: '+ New service' }).click()
+  await page.locator('[data-field="service-name"]').fill('Kathy Turn Leading')
+  await page.getByRole('button', { name: '+ Add song' }).click()
+  await page.locator('.picker .card.clickable').first().click()
+  await page.getByRole('button', { name: 'Save' }).click()
+  await expect(page.getByRole('heading', { name: 'Kathy Turn Leading', level: 2 })).toBeVisible()
+  expect(pushedServices.length).toBe(1)
+})

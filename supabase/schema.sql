@@ -718,3 +718,584 @@ $$;
 revoke all on function public.is_team_admin(uuid) from public, anon, authenticated;
 revoke all on function public.is_protected_admin(uuid) from public, anon, authenticated;
 revoke all on function public.random_team_code(text, int) from public, anon, authenticated;
+
+
+-- ---------------------------------------------------------------------------
+-- v6 (safe to re-run): admin role assignment, pre-assigned team invites,
+-- and allowing view-only members to build/edit services while keeping the
+-- song library and team settings read-only.
+-- ---------------------------------------------------------------------------
+
+alter table public.teams add column if not exists viewers_can_build_services boolean not null default true;
+alter table public.services add column if not exists created_by uuid references auth.users (id) on delete set null;
+
+create or replace function public.services_set_created_by()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if tg_op = 'INSERT' then
+    if auth.uid() is not null then
+      new.created_by := auth.uid();
+    end if;
+    return new;
+  end if;
+  new.created_by := old.created_by;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_services_created_by on public.services;
+create trigger trg_services_created_by
+  before insert or update on public.services
+  for each row execute function public.services_set_created_by();
+
+create or replace function public.profiles_protect_privilege_cols()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is not null and coalesce(current_setting('cupc.role_rpc', true), '') <> '1' then
+    if new.role is distinct from old.role
+       or new.can_edit is distinct from old.can_edit
+       or new.team_id is distinct from old.team_id then
+      raise exception 'Only a team admin can change roles';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_profiles_protect_privilege_cols on public.profiles;
+create trigger trg_profiles_protect_privilege_cols
+  before update on public.profiles
+  for each row execute function public.profiles_protect_privilege_cols();
+
+drop policy if exists profiles_admin_update_team on public.profiles;
+create policy profiles_admin_update_team on public.profiles
+  for update using (public.is_team_admin(team_id))
+  with check (public.is_team_admin(team_id));
+
+create or replace function public.can_viewer_build_services(tid uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.profiles p
+    join public.teams t on t.id = p.team_id
+    where p.id = auth.uid()
+      and p.team_id = tid
+      and t.viewers_can_build_services = true
+  )
+$$;
+
+drop policy if exists services_write on public.services;
+drop policy if exists services_insert on public.services;
+create policy services_insert on public.services
+  for insert with check (
+    public.is_team_editor(team_id) or public.can_viewer_build_services(team_id)
+  );
+
+drop policy if exists services_update on public.services;
+create policy services_update on public.services
+  for update
+  using (public.is_team_editor(team_id) or public.can_viewer_build_services(team_id))
+  with check (public.is_team_editor(team_id) or public.can_viewer_build_services(team_id));
+
+drop policy if exists services_delete on public.services;
+create policy services_delete on public.services
+  for delete using (
+    public.is_team_editor(team_id)
+    or (public.can_viewer_build_services(team_id) and created_by = auth.uid())
+  );
+
+create table if not exists public.team_invites (
+  id uuid primary key default gen_random_uuid(),
+  team_id uuid not null references public.teams (id) on delete cascade,
+  token text unique not null,
+  display_name text not null default '',
+  role text not null default 'viewer' check (role in ('viewer', 'editor', 'admin')),
+  created_by uuid references auth.users (id) on delete set null,
+  accepted_by uuid references auth.users (id) on delete set null,
+  accepted_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists team_invites_team_id_idx on public.team_invites (team_id);
+alter table public.team_invites enable row level security;
+
+-- Refresh existing profile-mutating RPCs so they set cupc.role_rpc and return viewers_can_build_services.
+create or replace function public.create_team(p_name text, p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  code text := upper(trim(p_code));
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  if code is null or length(code) < 4 then
+    raise exception 'Join code must be at least 4 characters';
+  end if;
+  insert into public.teams (name, join_code)
+  values (coalesce(nullif(trim(p_name), ''), 'CUPC Mississauga Worship'), code)
+  returning id into tid;
+
+  perform set_config('cupc.role_rpc', '1', true);
+  insert into public.profiles (id, team_id, display_name, role, can_edit)
+  values (auth.uid(), tid, null, 'admin', true)
+  on conflict (id) do update
+    set team_id = excluded.team_id,
+        role = 'admin',
+        can_edit = true;
+
+  return jsonb_build_object('team_id', tid, 'role', 'admin', 'can_edit', true, 'join_code', code, 'viewers_can_build_services', true);
+end;
+$$;
+
+create or replace function public.join_team_with_code(
+  p_code text,
+  p_display_name text default null,
+  p_editor_code text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  r text;
+  edit boolean;
+  editor_ok boolean := false;
+  stored_hash text;
+  vbuild boolean := true;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  select id, editor_code_hash, viewers_can_build_services
+    into tid, stored_hash, vbuild
+    from public.teams
+   where join_code = upper(trim(p_code));
+  if tid is null then
+    raise exception 'Unknown join code';
+  end if;
+
+  if p_editor_code is not null and length(trim(p_editor_code)) > 0 then
+    if stored_hash is null or stored_hash = '' then
+      raise exception 'Unknown editor code';
+    end if;
+    editor_ok := (stored_hash = crypt(upper(trim(p_editor_code)), stored_hash));
+    if not editor_ok then
+      raise exception 'Unknown editor code';
+    end if;
+  end if;
+
+  perform set_config('cupc.role_rpc', '1', true);
+  insert into public.profiles (id, team_id, display_name, role, can_edit)
+  values (
+    auth.uid(),
+    tid,
+    p_display_name,
+    'member',
+    editor_ok
+  )
+  on conflict (id) do update
+    set team_id = excluded.team_id,
+        display_name = coalesce(excluded.display_name, public.profiles.display_name),
+        role = case
+          when public.is_protected_admin(public.profiles.id) then 'admin'
+          when public.profiles.role = 'admin' then 'admin'
+          else 'member'
+        end,
+        can_edit = case
+          when public.is_protected_admin(public.profiles.id) then true
+          when public.profiles.role = 'admin' then true
+          when editor_ok then true
+          else public.profiles.can_edit
+        end;
+
+  if public.is_protected_admin(auth.uid()) then
+    update public.profiles
+       set role = 'admin', can_edit = true, team_id = tid
+     where id = auth.uid();
+  end if;
+
+  select role, can_edit into r, edit from public.profiles where id = auth.uid();
+  return jsonb_build_object('team_id', tid, 'role', r, 'can_edit', edit, 'viewers_can_build_services', coalesce(vbuild, true));
+end;
+$$;
+
+create or replace function public.claim_editor_code(p_editor_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  stored_hash text;
+  r text;
+  edit boolean;
+  vbuild boolean := true;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  select team_id into tid from public.profiles where id = auth.uid();
+  if tid is null then
+    raise exception 'Join a team first';
+  end if;
+  select editor_code_hash, viewers_can_build_services into stored_hash, vbuild from public.teams where id = tid;
+  if stored_hash is null or stored_hash = ''
+     or stored_hash <> crypt(upper(trim(p_editor_code)), stored_hash) then
+    raise exception 'Unknown editor code';
+  end if;
+  perform set_config('cupc.role_rpc', '1', true);
+  update public.profiles
+     set can_edit = true,
+         role = case when public.is_protected_admin(id) or role = 'admin' then 'admin' else role end
+   where id = auth.uid();
+  select role, can_edit into r, edit from public.profiles where id = auth.uid();
+  return jsonb_build_object('team_id', tid, 'role', r, 'can_edit', edit, 'viewers_can_build_services', coalesce(vbuild, true));
+end;
+$$;
+
+create or replace function public.team_admin_state()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  rec record;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can view team codes';
+  end if;
+  select name, join_code, (editor_code_hash is not null and editor_code_hash <> '') as has_editor_code, viewers_can_build_services
+    into rec
+    from public.teams where id = tid;
+  return jsonb_build_object(
+    'team_id', tid,
+    'name', rec.name,
+    'join_code', rec.join_code,
+    'has_editor_code', rec.has_editor_code,
+    'viewers_can_build_services', coalesce(rec.viewers_can_build_services, true)
+  );
+end;
+$$;
+
+create or replace function public.remove_team_member(p_user_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  admin_count int;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can remove members';
+  end if;
+  if p_user_id = auth.uid() then
+    raise exception 'You cannot remove yourself';
+  end if;
+  if public.is_protected_admin(p_user_id) then
+    raise exception 'That member cannot be removed';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_user_id and team_id = tid) then
+    raise exception 'Member not found';
+  end if;
+  select count(*) into admin_count from public.profiles where team_id = tid and role = 'admin';
+  if admin_count <= 1 and exists (select 1 from public.profiles where id = p_user_id and team_id = tid and role = 'admin') then
+    raise exception 'Cannot remove the last admin';
+  end if;
+  perform set_config('cupc.role_rpc', '1', true);
+  update public.profiles
+     set team_id = null, role = 'member', can_edit = false
+   where id = p_user_id and team_id = tid;
+  return jsonb_build_object('removed', p_user_id);
+end;
+$$;
+
+create or replace function public.set_team_member_role(p_user_id uuid, p_role text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  norm text := lower(trim(coalesce(p_role, '')));
+  admin_count int;
+  cur_role text;
+  next_role text;
+  next_edit boolean;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can change roles';
+  end if;
+  if norm not in ('viewer', 'editor', 'admin') then
+    raise exception 'Invalid role';
+  end if;
+  if p_user_id = auth.uid() then
+    raise exception 'You cannot change your own role';
+  end if;
+  if public.is_protected_admin(p_user_id) then
+    raise exception 'That member cannot be changed';
+  end if;
+  select role into cur_role from public.profiles where id = p_user_id and team_id = tid;
+  if cur_role is null then
+    raise exception 'Member not found';
+  end if;
+  if cur_role = 'admin' and norm <> 'admin' then
+    select count(*) into admin_count from public.profiles where team_id = tid and role = 'admin';
+    if admin_count <= 1 then
+      raise exception 'Cannot remove the last admin';
+    end if;
+  end if;
+
+  next_role := case when norm = 'admin' then 'admin' else 'member' end;
+  next_edit := (norm in ('admin', 'editor'));
+
+  perform set_config('cupc.role_rpc', '1', true);
+  update public.profiles
+     set role = next_role,
+         can_edit = next_edit
+   where id = p_user_id and team_id = tid;
+
+  return jsonb_build_object('id', p_user_id, 'role', next_role, 'can_edit', next_edit);
+end;
+$$;
+
+create or replace function public.set_team_viewer_build(p_enabled boolean)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  enabled boolean := coalesce(p_enabled, true);
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can update team permissions';
+  end if;
+  update public.teams
+     set viewers_can_build_services = enabled
+   where id = tid;
+  return jsonb_build_object('viewers_can_build_services', enabled);
+end;
+$$;
+
+create or replace function public.create_team_invite(p_display_name text default '', p_role text default 'viewer')
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  norm text := lower(trim(coalesce(p_role, 'viewer')));
+  tok text;
+  rec record;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can invite members';
+  end if;
+  if norm not in ('viewer', 'editor', 'admin') then
+    raise exception 'Invalid role';
+  end if;
+  tok := public.random_team_code('CUPC-INV-', 10);
+  insert into public.team_invites (team_id, token, display_name, role, created_by)
+  values (tid, tok, trim(coalesce(p_display_name, '')), norm, auth.uid())
+  returning id, token, display_name, role, created_at into rec;
+
+  return jsonb_build_object(
+    'id', rec.id,
+    'token', rec.token,
+    'display_name', rec.display_name,
+    'role', rec.role,
+    'created_at', rec.created_at
+  );
+end;
+$$;
+
+create or replace function public.list_team_invites()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can list invites';
+  end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+      'id', i.id,
+      'token', i.token,
+      'display_name', i.display_name,
+      'role', i.role,
+      'created_at', i.created_at
+    ) order by i.created_at desc)
+    from public.team_invites i
+    where i.team_id = tid
+      and i.accepted_at is null
+  ), '[]'::jsonb);
+end;
+$$;
+
+create or replace function public.revoke_team_invite(p_invite_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can revoke invites';
+  end if;
+  delete from public.team_invites
+   where id = p_invite_id and team_id = tid;
+  return jsonb_build_object('revoked', p_invite_id);
+end;
+$$;
+
+create or replace function public.accept_team_invite(p_token text, p_display_name text default null)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  inv record;
+  vbuild boolean := true;
+  target_role text;
+  target_edit boolean;
+  chosen_name text;
+  r text;
+  edit boolean;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  select * into inv
+    from public.team_invites
+   where token = upper(trim(coalesce(p_token, '')))
+     and accepted_at is null;
+  if inv.id is null then
+    raise exception 'Unknown or expired invite';
+  end if;
+
+  select viewers_can_build_services into vbuild from public.teams where id = inv.team_id;
+  target_role := case when inv.role = 'admin' then 'admin' else 'member' end;
+  target_edit := (inv.role in ('admin', 'editor'));
+  chosen_name := coalesce(nullif(trim(p_display_name), ''), nullif(trim(inv.display_name), ''));
+
+  perform set_config('cupc.role_rpc', '1', true);
+  insert into public.profiles (id, team_id, display_name, role, can_edit)
+  values (auth.uid(), inv.team_id, chosen_name, target_role, target_edit)
+  on conflict (id) do update
+    set team_id = excluded.team_id,
+        display_name = coalesce(excluded.display_name, public.profiles.display_name),
+        role = case
+          when public.is_protected_admin(public.profiles.id) then 'admin'
+          when public.profiles.role = 'admin' then 'admin'
+          when target_role = 'admin' then 'admin'
+          else 'member'
+        end,
+        can_edit = case
+          when public.is_protected_admin(public.profiles.id) then true
+          when public.profiles.role = 'admin' or target_role = 'admin' then true
+          when target_edit then true
+          else public.profiles.can_edit
+        end;
+
+  if public.is_protected_admin(auth.uid()) then
+    update public.profiles
+       set role = 'admin', can_edit = true, team_id = inv.team_id
+     where id = auth.uid();
+  end if;
+
+  update public.team_invites
+     set accepted_by = auth.uid(),
+         accepted_at = now()
+   where id = inv.id;
+
+  select role, can_edit into r, edit from public.profiles where id = auth.uid();
+  return jsonb_build_object(
+    'team_id', inv.team_id,
+    'role', r,
+    'can_edit', edit,
+    'display_name', chosen_name,
+    'viewers_can_build_services', coalesce(vbuild, true)
+  );
+end;
+$$;
+
+revoke all on function public.services_set_created_by() from public, anon, authenticated;
+revoke all on function public.profiles_protect_privilege_cols() from public, anon, authenticated;
+revoke all on function public.can_viewer_build_services(uuid) from public, anon;
+revoke all on function public.set_team_member_role(uuid, text) from public, anon;
+revoke all on function public.set_team_viewer_build(boolean) from public, anon;
+revoke all on function public.create_team_invite(text, text) from public, anon;
+revoke all on function public.list_team_invites() from public, anon;
+revoke all on function public.revoke_team_invite(uuid) from public, anon;
+revoke all on function public.accept_team_invite(text, text) from public, anon;
+
+grant execute on function public.can_viewer_build_services(uuid) to authenticated;
+grant execute on function public.set_team_member_role(uuid, text) to authenticated;
+grant execute on function public.set_team_viewer_build(boolean) to authenticated;
+grant execute on function public.create_team_invite(text, text) to authenticated;
+grant execute on function public.list_team_invites() to authenticated;
+grant execute on function public.revoke_team_invite(uuid) to authenticated;
+grant execute on function public.accept_team_invite(text, text) to authenticated;

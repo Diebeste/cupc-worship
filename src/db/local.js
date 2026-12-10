@@ -110,6 +110,8 @@ export function defaultSettings() {
     supabaseAnonKey: BUILTIN_SUPABASE.anonKey || '',
     joinCode: BUILTIN_SUPABASE.joinCode || '',
     role: 'admin',
+    canEdit: true,
+    viewersCanBuild: true,
     userEmail: '',
     userId: '',
     teamId: '',

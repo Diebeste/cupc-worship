@@ -110,11 +110,13 @@ If you already have local songs (including the seeded 15/11 and Semana de alaban
 
 | Role | What they can do |
 | --- | --- |
-| **Admin** (worship leader) | View, create, edit, delete songs and services |
-| **Member** | View the shared library and setlists, use transpose and stage view |
-| **Member + can_edit** | Same as admin for editing, without being listed as admin |
+| **Admin** | Full access: manage team members, assign roles, rotate codes, edit songs, schedule, and services |
+| **Editor** (`member` + `can_edit`) | Create, edit, and delete songs, schedule notes, and services |
+| **Viewer** (`member`, default) | View songs, services, schedule, stage view, and transpose; can also build/edit services when **Allow viewers to build services** is enabled (on by default) |
 
-Local demo mode (no Supabase keys) treats everyone on that device as an editor.
+Admins can assign or change member roles and generate view-only (or pre-assigned role) invite links directly inside **Settings → Team members** without opening Supabase Table Editor.
+
+Local demo mode (no Supabase keys / not joined to a team) treats everyone on that device as an editor.
 
 ## If something goes wrong
 
@@ -126,6 +128,6 @@ Local demo mode (no Supabase keys) treats everyone on that device as an editor.
 The official schema file is the source of truth: [`supabase/schema.sql`](supabase/schema.sql).
 
 
-## Schema updates (v2 — roles and schedule)
+## Schema updates (v2–v6 — roles, invites, and service builder)
 
-If you already ran the original `schema.sql`, run the file again in the SQL Editor. The new section at the bottom is safe to re-run: it adds `voices`, `instruments`, `ujier`, `subtitle` and `schedule_pin` on `services`, converts any `adhoc` type to `service`, and creates the `members` and `schedule_meta` tables with the same row-level security.
+If you already ran an earlier `schema.sql`, paste and run the latest `supabase/schema.sql` again in the Supabase SQL Editor. All migration sections at the bottom (`v2` through `v6`) are safe to re-run: `v6` adds in-app admin role assignment (`set_team_member_role`), pre-assigned invite links (`team_invites`), and lets view-only members build/edit services while keeping the shared song library and team settings read-only.
