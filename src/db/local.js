@@ -1,4 +1,4 @@
-import { BUILTIN_SUPABASE } from '../data/supabase-config.js'
+import { BUILTIN_FIREBASE } from '../data/firebase-config.js'
 /** IndexedDB cache — source of truth in local/demo mode, cache when synced. */
 
 const DB_NAME = 'cupc-worship'
@@ -106,9 +106,13 @@ export function defaultSettings() {
     layout: 'stack',
     showChords: true,
     displayName: '',
-    supabaseUrl: BUILTIN_SUPABASE.url || '',
-    supabaseAnonKey: BUILTIN_SUPABASE.anonKey || '',
-    joinCode: BUILTIN_SUPABASE.joinCode || '',
+    firebaseProjectId: BUILTIN_FIREBASE.projectId || '',
+    firebaseApiKey: BUILTIN_FIREBASE.apiKey || '',
+    firebaseAuthDomain: BUILTIN_FIREBASE.authDomain || '',
+    firebaseStorageBucket: BUILTIN_FIREBASE.storageBucket || '',
+    firebaseMessagingSenderId: BUILTIN_FIREBASE.messagingSenderId || '',
+    firebaseAppId: BUILTIN_FIREBASE.appId || '',
+    joinCode: BUILTIN_FIREBASE.joinCode || '',
     role: 'admin',
     canEdit: true,
     viewersCanBuild: true,
@@ -124,7 +128,7 @@ export async function exportBackup({ songs, services, settings, members, schedul
     version: 2,
     exportedAt: nowIso(),
     app: 'cupc-worship',
-    settings: { ...settings, supabaseAnonKey: settings.supabaseAnonKey ? '[redacted — re-enter in Settings]' : '' },
+    settings: { ...settings },
     songs,
     services,
     members: members || [],

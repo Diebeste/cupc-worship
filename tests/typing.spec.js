@@ -22,8 +22,6 @@ const FIELDS = [
   { hash: '#/schedule?month=2026-11', sel: '[data-field="sched-banner"]' },
   { hash: '#/settings', sel: '[data-field="settings-name"]', openSync: true },
   { hash: '#/settings', sel: '[data-field="settings-join"]', openSync: true },
-  { hash: '#/settings', sel: '[data-field="settings-email"]', openSync: true },
-  { hash: '#/settings', sel: '[data-field="settings-url"]', openSync: true, openAdvanced: true },
   { hash: '#/import', sel: '[data-field="import-paste"]' }
 ]
 
@@ -38,9 +36,8 @@ async function openDetails(page, selector) {
   if (!(await details.evaluate((el) => el.open))) await details.locator('summary').first().click()
 }
 
-async function typeAndStay(page, sel, text, { openAdvanced = false, openSync = false } = {}) {
+async function typeAndStay(page, sel, text, { openSync = false } = {}) {
   if (openSync) await openDetails(page, 'details.team-sync-details')
-  if (openAdvanced) await openDetails(page, 'details.advanced-sync')
   const loc = page.locator(sel).first()
   await expect(loc).toBeVisible()
   await loc.evaluate((el) => { el.value = '' })
@@ -60,94 +57,42 @@ async function typeAllMajorFields(page) {
       lastHash = field.hash
       await expect(page.locator('.page, .app-shell').first()).toBeVisible()
     }
-    await typeAndStay(page, field.sel, PHRASE, { openAdvanced: !!field.openAdvanced, openSync: !!field.openSync })
+    await typeAndStay(page, field.sel, PHRASE, { openSync: !!field.openSync })
   }
 }
 
 test('types a multi-word string into each major field without losing focus', async ({ page }) => {
   await waitReady(page)
   await page.goto('./#/settings')
-  await expect(page.locator('.build-stamp')).toContainText('cupc-worship-v18')
+  await expect(page.locator('.build-stamp')).toContainText('cupc-worship-v19')
   await typeAllMajorFields(page)
 })
 
-const SUPA = /jpiwwwzozivkdgajiltm\.supabase\.co/
-const USER_ID = '11111111-1111-1111-1111-111111111111'
-const TEAM_ID = '50b2b04b-3657-47c3-8b99-d8fab258a119'
-
-function cors() {
-  return {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': '*',
-    'Access-Control-Allow-Methods': 'GET,POST,PATCH,PUT,DELETE,OPTIONS',
-    'Content-Type': 'application/json'
-  }
-}
-
-function fakeJwt(payload) {
-  const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
-  return `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc(payload)}.sig`
-}
-
-function makeSession() {
-  const now = Math.floor(Date.now() / 1000)
-  const user = {
-    id: USER_ID,
-    aud: 'authenticated',
-    role: 'authenticated',
-    email: 'teammate@church.org',
-    is_anonymous: false,
-    user_metadata: { display_name: 'Teammate' },
-    app_metadata: { provider: 'email' }
-  }
-  const access_token = fakeJwt({
-    sub: USER_ID,
-    role: 'authenticated',
-    aud: 'authenticated',
-    exp: now + 3600,
-    iat: now,
-    email: user.email
-  })
-  return {
-    access_token,
-    refresh_token: 'refresh',
-    expires_in: 3600,
-    expires_at: now + 3600,
-    token_type: 'bearer',
-    user
-  }
-}
-
-async function mockSignedInSync(page, session) {
-  await page.route(SUPA, async (route) => {
-    const req = route.request()
-    const url = req.url()
-    const method = req.method()
-    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors() })
-    if (url.includes('/auth/v1/user') || url.includes('/auth/v1/session')) {
-      return route.fulfill({ status: 200, json: session.user, headers: cors() })
-    }
-    if (url.includes('/auth/v1/token')) {
-      return route.fulfill({ status: 200, json: session, headers: cors() })
-    }
-    if (url.includes('/rest/v1/profiles')) {
-      return route.fulfill({
-        status: 200,
-        json: [{ id: USER_ID, team_id: TEAM_ID, role: 'admin', can_edit: true, display_name: 'Teammate' }],
-        headers: cors()
-      })
-    }
-    if (/\/rest\/v1\//.test(url)) return route.fulfill({ status: 200, json: [], headers: cors() })
-    return route.fulfill({ status: 200, json: {}, headers: cors() })
-  })
-}
-
 test('keeps focus while typing under a mocked signed-in sync session', async ({ page }) => {
-  const session = makeSession()
-  await page.addInitScript((sess) => {
-    localStorage.setItem('sb-jpiwwwzozivkdgajiltm-auth-token', JSON.stringify(sess))
-  }, session)
-  await mockSignedInSync(page, session)
+  await page.addInitScript(() => {
+    const session = { user: { id: 'uid-admin-1', email: '', is_anonymous: true } }
+    window.__CUPC_SYNC_MOCK__ = {
+      mock: true,
+      async getSession() { return session },
+      async pullAll() {
+        return {
+          songs: [],
+          services: [],
+          members: [],
+          scheduleMeta: {},
+          profile: { id: 'uid-admin-1', team_id: 'cupc-mississauga', role: 'admin', can_edit: true, display_name: 'Teammate' },
+          team: { id: 'cupc-mississauga', name: 'CUPC Mississauga Worship', viewers_can_build_services: true },
+          session
+        }
+      },
+      async loadAdminState() {
+        return { team_id: 'cupc-mississauga', name: 'CUPC Mississauga Worship', join_code: 'CUPC-ALABANZA', viewers_can_build_services: true }
+      },
+      async listTeamMembers() {
+        return [{ id: 'uid-admin-1', display_name: 'Teammate', role: 'admin', can_edit: true, protected: true, logged_in: true }]
+      }
+    }
+  })
   await waitReady(page)
 
   await page.goto('./#/songs')

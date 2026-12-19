@@ -4,7 +4,7 @@ import { t as tr, weekdaysShort } from './i18n.js'
 import * as db from './db/local.js'
 import * as sync from './db/sync.js'
 import { stampedSeed, SONG_LIBRARY_VERSION, mergeSeedSongs } from './data/seed.js'
-import { BUILTIN_SUPABASE } from './data/supabase-config.js'
+import { BUILTIN_FIREBASE } from './data/firebase-config.js'
 import { APP_VERSION } from './data/build-info.js'
 import { DATA_VERSION, SERVICE_TYPES, normalizeService, migrateLocalData, currentMonth, shiftMonth, monthLabel, servicesForMonth, servicesOnDate, formatDayHeading } from './data/roles.js'
 import { mountRolesFields, renderRolesView } from './views/rolesForm.js'
@@ -1923,9 +1923,6 @@ function pageSettings() {
   const inviteToken = (q.invite || '').trim()
   const joinParam = (q.join || '').trim()
   const nameParam = (q.name || '').trim()
-  const url = h('input', { 'data-field': 'settings-url', value: s.supabaseUrl || '', placeholder: 'https://xxxx.supabase.co', autocomplete: 'off' })
-  const key = h('input', { 'data-field': 'settings-anon-key', value: s.supabaseAnonKey || '', placeholder: 'eyJ…', autocomplete: 'off' })
-  const email = h('input', { type: 'email', 'data-field': 'settings-email', value: s.userEmail || '', placeholder: 'you@church.org' })
   const join = h('input', {
     'data-field': 'settings-join',
     value: (!s.teamId && joinParam) ? joinParam : (s.joinCode || 'CUPC-ALABANZA'),
@@ -1957,16 +1954,6 @@ function pageSettings() {
         }, state.syncBusy ? t('joining') : t('join')),
         h('hr', { class: 'sep' })
       ) : null,
-      h('div', { class: 'field' }, h('label', {}, t('magicLink')), email),
-      h('button', { class: 'btn secondary', type: 'button', onclick: async () => {
-        s.displayName = name.value.trim()
-        await persistSettings()
-        try {
-          await sync.sendMagicLink(s, email.value.trim(), `${location.origin}${BASE}`)
-          toast(t('linkSent'))
-        } catch (e) { syncToast(e) }
-      } }, t('sendLink')),
-      h('hr', { class: 'sep' }),
       h('div', { class: 'actions' },
         h('button', { class: 'btn secondary', type: 'button', onclick: exportBackup }, t('exportBackup')),
         h('button', { class: 'btn secondary', type: 'button', onclick: importBackup }, t('importBackup'))
@@ -1974,15 +1961,7 @@ function pageSettings() {
       h('p', { class: 'help', style: { marginTop: '10px' } }, t('installHint')),
       h('details', { class: 'advanced-sync', style: { marginTop: '12px' } },
         h('summary', {}, t('advancedSync')),
-        h('div', { class: 'field', style: { marginTop: '10px' } }, h('label', {}, t('supabaseUrl')), url),
-        h('div', { class: 'field' }, h('label', {}, t('supabaseKey')), key),
-        h('button', { class: 'btn', type: 'button', onclick: async () => {
-          s.supabaseUrl = url.value.trim().replace(/\/$/, '')
-          s.supabaseAnonKey = key.value.trim()
-          await persistSettings()
-          toast(t('saved'))
-          render()
-        } }, t('connect'))
+        h('p', { class: 'help', style: { marginTop: '8px' } }, `Firebase: ${s.firebaseProjectId || BUILTIN_FIREBASE.projectId}`)
       )
     )
   )
@@ -2187,9 +2166,18 @@ async function boot() {
     const saved = await db.getMeta('settings')
     if (saved) state.settings = { ...db.defaultSettings(), ...saved }
     else state.settings = db.defaultSettings()
-    if (!state.settings.supabaseUrl && BUILTIN_SUPABASE.url) state.settings.supabaseUrl = BUILTIN_SUPABASE.url
-    if (!state.settings.supabaseAnonKey && BUILTIN_SUPABASE.anonKey) state.settings.supabaseAnonKey = BUILTIN_SUPABASE.anonKey
-    if (!state.settings.joinCode && BUILTIN_SUPABASE.joinCode) state.settings.joinCode = BUILTIN_SUPABASE.joinCode
+    if (!state.settings.firebaseProjectId && BUILTIN_FIREBASE.projectId) state.settings.firebaseProjectId = BUILTIN_FIREBASE.projectId
+    if (!state.settings.firebaseApiKey && BUILTIN_FIREBASE.apiKey) state.settings.firebaseApiKey = BUILTIN_FIREBASE.apiKey
+    if (!state.settings.firebaseAuthDomain && BUILTIN_FIREBASE.authDomain) state.settings.firebaseAuthDomain = BUILTIN_FIREBASE.authDomain
+    if (!state.settings.firebaseStorageBucket && BUILTIN_FIREBASE.storageBucket) state.settings.firebaseStorageBucket = BUILTIN_FIREBASE.storageBucket
+    if (!state.settings.firebaseMessagingSenderId && BUILTIN_FIREBASE.messagingSenderId) state.settings.firebaseMessagingSenderId = BUILTIN_FIREBASE.messagingSenderId
+    if (!state.settings.firebaseAppId && BUILTIN_FIREBASE.appId) state.settings.firebaseAppId = BUILTIN_FIREBASE.appId
+    if (!state.settings.joinCode && BUILTIN_FIREBASE.joinCode) state.settings.joinCode = BUILTIN_FIREBASE.joinCode
+    // Reset stale Supabase UUID teamId from older versions so devices cleanly sign in to Firebase
+    if (state.settings.teamId && /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(state.settings.teamId)) {
+      state.settings.teamId = ''
+      state.settings.userId = ''
+    }
     const [songs, services] = await Promise.all([db.getAll('songs'), db.getAll('services')])
     const existingMembers = await db.getMeta('members')
     const existingMeta = await db.getMeta('scheduleMeta')

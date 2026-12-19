@@ -1,0 +1,339 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// All application data is scoped under `teams/{teamId}` (e.g. `teams/cupc-mississauga`).
+//
+// Collection: teams/{teamId}
+// Document ID: teamId (provisioned by admin/setup; client create/delete disabled)
+// Fields:
+//   - name: string (required, 1..120 chars) - Team display name
+//   - joinCode: string (required, 1..120 chars) - Public viewer join code shown to admins
+//   - viewersCanBuildServices: bool (required) - Whether non-editor members can create/edit/delete own services
+//   - updatedAt: string (required, <= 120 chars) - ISO timestamp string of last update
+//
+// Collection: teams/{teamId}/private/{docId}
+// Document ID: 'codes' (server/setup-only; never readable or writable by clients)
+// Fields:
+//   - joinCode: string - Viewer join code verified server-side in rules
+//   - adminCode: string - Leader/admin code verified server-side in rules (never exposed to clients)
+//
+// Collection: teams/{teamId}/claims/{uid}
+// Document ID: Firebase Auth UID (write-only claim doc written in atomic batch with members/{uid})
+// Fields:
+//   - code: string (required, 1..64 chars) - Submitted join or admin code
+//   - ts: string (required, 1..64 chars) - ISO timestamp string
+//
+// Collection: teams/{teamId}/members/{uid}
+// Document ID: Firebase Auth UID (no email/phone/private PII stored here)
+// Fields:
+//   - displayName: string (required, <= 120 chars) - Member display name
+//   - role: string (required, 'admin' | 'member') - Team role
+//   - canEdit: bool (required; must be true when role == 'admin') - Editor permission flag
+//   - loggedIn: bool (required) - Online/session status flag
+//   - lastSeenAt: string (required, <= 64 chars) - Last activity ISO timestamp string
+//   - joinedAt: string (required, <= 64 chars, immutable) - Join ISO timestamp string
+//   - protected: bool (required, must be false on create, immutable by self) - Protects founder/primary admin
+//
+// Collection: teams/{teamId}/songs/{songId}
+// Document ID: songId
+// Fields:
+//   - title: string (required, <= 200 chars) - Song title
+//   - artist: string (optional, <= 200 chars)
+//   - originalKey: string (optional, <= 32 chars)
+//   - bpm: string (<= 32 chars) or number (0..500) (optional)
+//   - notes: string (optional, <= 20000 chars)
+//   - sections: list (optional, <= 200 items)
+//   - createdAt / updatedAt: string (optional, <= 64 chars)
+//
+// Collection: teams/{teamId}/services/{serviceId}
+// Document ID: serviceId
+// Fields:
+//   - name: string (required, <= 200 chars) - Service name
+//   - createdBy: string (required, 1..128 chars, immutable; must equal auth.uid on create)
+//   - date, type, leader, ujier, subtitle, schedulePin, notes, voices, instruments, items, createdAt, updatedAt (optional, bounded)
+//
+// Collection: teams/{teamId}/roster/{docId}
+// Document ID: roster member ID
+// Fields:
+//   - name: string (optional, <= 200 chars), id, teamId, updatedAt (optional, bounded)
+//
+// Collection: teams/{teamId}/scheduleMeta/{month}
+// Document ID: YYYY-MM month key
+// Fields:
+//   - month: string (optional, <= 32 chars)
+//   - practiceNotes: string (optional, <= 10000 chars)
+//   - banner: string (optional, <= 1000 chars)
+//   - updatedAt: string (optional, <= 64 chars)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Auth & Ownership Helpers
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNullableString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data) || (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    // ===============================================================
+    // Team Role & Policy Helpers
+    // ===============================================================
+
+    function memberDocPath(teamId, uid) {
+      return /databases/$(database)/documents/teams/$(teamId)/members/$(uid);
+    }
+
+    function isTeamMember(teamId) {
+      return isAuthenticated() && exists(memberDocPath(teamId, request.auth.uid));
+    }
+
+    function isTeamAdmin(teamId) {
+      return isTeamMember(teamId) &&
+             get(memberDocPath(teamId, request.auth.uid)).data.role == 'admin';
+    }
+
+    function hasEditorPrivileges(teamId) {
+      let m = get(memberDocPath(teamId, request.auth.uid)).data;
+      return m.role == 'admin' || m.canEdit == true;
+    }
+
+    function isTeamEditor(teamId) {
+      return isTeamMember(teamId) && hasEditorPrivileges(teamId);
+    }
+
+    function teamAllowsViewerBuild(teamId) {
+      return get(/databases/$(database)/documents/teams/$(teamId)).data.viewersCanBuildServices == true;
+    }
+
+    function hasValidJoinOrAdminClaim(teamId, uid, data) {
+      let codes = get(/databases/$(database)/documents/teams/$(teamId)/private/codes).data;
+      let claimCode = getAfter(/databases/$(database)/documents/teams/$(teamId)/claims/$(uid)).data.code;
+      return (claimCode == codes.adminCode && data.role == 'admin' && data.canEdit == true) ||
+             (claimCode == codes.joinCode && data.role == 'member' && data.canEdit == false);
+    }
+
+    function hasValidAdminClaim(teamId, uid) {
+      let codes = get(/databases/$(database)/documents/teams/$(teamId)/private/codes).data;
+      let claimCode = getAfter(/databases/$(database)/documents/teams/$(teamId)/claims/$(uid)).data.code;
+      return claimCode == codes.adminCode;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidTeam(data) {
+      return data.keys().hasAll(['name', 'joinCode', 'viewersCanBuildServices', 'updatedAt']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+             data.joinCode is string && data.joinCode.size() > 0 && data.joinCode.size() <= 120 &&
+             data.viewersCanBuildServices is bool &&
+             data.updatedAt is string && data.updatedAt.size() <= 120;
+    }
+
+    function isValidClaim(data) {
+      return data.keys().hasOnly(['code', 'ts']) &&
+             data.keys().hasAll(['code', 'ts']) &&
+             data.code is string && data.code.size() > 0 && data.code.size() <= 64 &&
+             data.ts is string && data.ts.size() > 0 && data.ts.size() <= 64;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasOnly(['displayName', 'role', 'canEdit', 'loggedIn', 'lastSeenAt', 'joinedAt', 'protected']) &&
+             data.keys().hasAll(['displayName', 'role', 'canEdit', 'loggedIn', 'lastSeenAt', 'joinedAt', 'protected']) &&
+             data.displayName is string && data.displayName.size() <= 120 &&
+             data.role in ['admin', 'member'] &&
+             data.canEdit is bool &&
+             (data.role != 'admin' || data.canEdit == true) &&
+             data.loggedIn is bool &&
+             data.lastSeenAt is string && data.lastSeenAt.size() <= 64 &&
+             data.joinedAt is string && data.joinedAt.size() <= 64 &&
+             data.protected is bool;
+    }
+
+    function isValidSong(data) {
+      return data.keys().size() <= 32 &&
+             data.title is string && data.title.size() <= 200 &&
+             isValidOptionalString(data, 'id', 128) &&
+             isValidOptionalNullableString(data, 'teamId', 128) &&
+             isValidOptionalString(data, 'artist', 200) &&
+             isValidOptionalString(data, 'originalKey', 32) &&
+             (!('bpm' in data) ||
+              (data.bpm is string && data.bpm.size() <= 32) ||
+              (data.bpm is number && data.bpm >= 0 && data.bpm <= 500)) &&
+             isValidOptionalString(data, 'notes', 20000) &&
+             isValidOptionalList(data, 'sections', 200) &&
+             isValidOptionalString(data, 'createdAt', 64) &&
+             isValidOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isValidService(data) {
+      return data.keys().size() <= 32 &&
+             data.name is string && data.name.size() <= 200 &&
+             data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128 &&
+             isValidOptionalString(data, 'id', 128) &&
+             isValidOptionalNullableString(data, 'teamId', 128) &&
+             isValidOptionalNullableString(data, 'date', 64) &&
+             isValidOptionalString(data, 'type', 64) &&
+             isValidOptionalString(data, 'leader', 200) &&
+             isValidOptionalList(data, 'voices', 100) &&
+             isValidOptionalList(data, 'instruments', 100) &&
+             isValidOptionalString(data, 'ujier', 200) &&
+             isValidOptionalString(data, 'subtitle', 300) &&
+             isValidOptionalString(data, 'schedulePin', 64) &&
+             isValidOptionalString(data, 'notes', 20000) &&
+             isValidOptionalList(data, 'items', 200) &&
+             isValidOptionalString(data, 'createdAt', 64) &&
+             isValidOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isValidRosterEntry(data) {
+      return data.keys().size() <= 20 &&
+             isValidOptionalString(data, 'id', 128) &&
+             isValidOptionalNullableString(data, 'teamId', 128) &&
+             isValidOptionalString(data, 'name', 200) &&
+             isValidOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isValidScheduleMeta(data) {
+      return data.keys().size() <= 20 &&
+             isValidOptionalString(data, 'month', 32) &&
+             isValidOptionalString(data, 'practiceNotes', 10000) &&
+             isValidOptionalString(data, 'banner', 1000) &&
+             isValidOptionalString(data, 'updatedAt', 64);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /teams/{teamId} {
+      allow read: if isTeamMember(teamId);
+      allow create: if false;
+      allow delete: if false;
+      allow update: if isTeamAdmin(teamId) &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                         'name', 'joinCode', 'viewersCanBuildServices', 'updatedAt'
+                       ]) &&
+                       isValidTeam(request.resource.data);
+
+      // Server/setup-only secret codes (never readable or writable by any client)
+      match /private/{docId} {
+        allow read, write: if false;
+      }
+
+      // Write-only claim documents used inside atomic writeBatch with members/{uid}
+      match /claims/{uid} {
+        allow read: if false;
+        allow create, update: if isOwner(uid) && isValidClaim(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Team membership & role records
+      match /members/{uid} {
+        allow read: if isAuthenticated() && (request.auth.uid == uid || isTeamMember(teamId));
+
+        // Self-join via atomic writeBatch with claims/{uid}
+        allow create: if isOwner(uid) &&
+                         isValidMember(request.resource.data) &&
+                         request.resource.data.protected == false &&
+                         hasValidJoinOrAdminClaim(teamId, uid, request.resource.data);
+
+        // Path A: Self-upgrade via admin code in atomic batch
+        // Path B: Self profile/activity heartbeat (displayName, lastSeenAt, loggedIn only)
+        // Path C: Admin role management for non-protected other members
+        allow update: if isValidMember(request.resource.data) && (
+          (
+            isOwner(uid) &&
+            hasValidAdminClaim(teamId, uid) &&
+            request.resource.data.role == 'admin' &&
+            request.resource.data.canEdit == true &&
+            areImmutableFieldsUnchanged(['protected', 'joinedAt'])
+          ) || (
+            isOwner(uid) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'displayName', 'lastSeenAt', 'loggedIn'
+            ])
+          ) || (
+            isTeamAdmin(teamId) &&
+            request.auth.uid != uid &&
+            resource.data.protected != true &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'role', 'canEdit'
+            ])
+          )
+        );
+
+        allow delete: if isTeamAdmin(teamId) &&
+                         request.auth.uid != uid &&
+                         resource.data.protected != true;
+      }
+
+      // Team song library
+      match /songs/{songId} {
+        allow read: if isTeamMember(teamId);
+        allow create, update: if isTeamEditor(teamId) && isValidSong(request.resource.data);
+        allow delete: if isTeamEditor(teamId);
+      }
+
+      // Team services & schedules
+      match /services/{serviceId} {
+        allow read: if isTeamMember(teamId);
+        allow create: if (isTeamEditor(teamId) || (isTeamMember(teamId) && teamAllowsViewerBuild(teamId))) &&
+                         isValidService(request.resource.data) &&
+                         request.resource.data.createdBy == request.auth.uid;
+        allow update: if (isTeamEditor(teamId) || (isTeamMember(teamId) && teamAllowsViewerBuild(teamId))) &&
+                         isValidService(request.resource.data) &&
+                         request.resource.data.createdBy == resource.data.createdBy;
+        allow delete: if isTeamEditor(teamId) ||
+                         (isTeamMember(teamId) &&
+                          teamAllowsViewerBuild(teamId) &&
+                          resource.data.createdBy == request.auth.uid);
+      }
+
+      // Team worship roster
+      match /roster/{docId} {
+        allow read: if isTeamMember(teamId);
+        allow create, update: if isTeamEditor(teamId) && isValidRosterEntry(request.resource.data);
+        allow delete: if isTeamEditor(teamId);
+      }
+
+      // Monthly schedule metadata (practice notes, banner)
+      match /scheduleMeta/{month} {
+        allow read: if isTeamMember(teamId);
+        allow create, update: if isTeamEditor(teamId) && isValidScheduleMeta(request.resource.data);
+        allow delete: if isTeamEditor(teamId);
+      }
+    }
+
+    // Default deny-all fallback for any other path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

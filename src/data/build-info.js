@@ -1,1 +1,1 @@
-export const APP_VERSION = 'cupc-worship-v18'
+export const APP_VERSION = 'cupc-worship-v19'

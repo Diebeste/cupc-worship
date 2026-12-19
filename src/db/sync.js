@@ -1,479 +1,571 @@
-/** Optional Supabase sync. The app runs fully offline until URL + anon key are saved. */
+/** Firebase (Auth + Cloud Firestore) team sync. The app runs offline from IndexedDB and syncs via Firebase. */
+import { BUILTIN_FIREBASE } from '../data/firebase-config.js'
 
-let client = null
-let currentConfig = { url: '', key: '' }
+let fbCache = null
+let joinInFlight = null
+let authWatchUnsub = null
 
 export function isConfigured(settings) {
-  return !!(settings?.supabaseUrl && settings?.supabaseAnonKey)
+  const projectId = settings?.firebaseProjectId || BUILTIN_FIREBASE.projectId
+  const apiKey = settings?.firebaseApiKey || BUILTIN_FIREBASE.apiKey
+  return !!(projectId && apiKey)
 }
 
-export async function getClient(settings) {
-  if (!isConfigured(settings)) {
-    client = null
-    currentConfig = { url: '', key: '' }
-    return null
+function getFirebaseConfig(settings) {
+  return {
+    apiKey: settings?.firebaseApiKey || BUILTIN_FIREBASE.apiKey,
+    authDomain: settings?.firebaseAuthDomain || BUILTIN_FIREBASE.authDomain,
+    projectId: settings?.firebaseProjectId || BUILTIN_FIREBASE.projectId,
+    storageBucket: settings?.firebaseStorageBucket || BUILTIN_FIREBASE.storageBucket,
+    messagingSenderId: settings?.firebaseMessagingSenderId || BUILTIN_FIREBASE.messagingSenderId,
+    appId: settings?.firebaseAppId || BUILTIN_FIREBASE.appId
   }
-  if (client && currentConfig.url === settings.supabaseUrl && currentConfig.key === settings.supabaseAnonKey) {
-    return client
+}
+
+function resolveTeamId(settings) {
+  return settings?.teamId || BUILTIN_FIREBASE.teamId || 'cupc-mississauga'
+}
+
+async function getFirebase(settings) {
+  if (!isConfigured(settings)) return null
+  if (typeof window !== 'undefined' && window.__CUPC_SYNC_MOCK__) {
+    return window.__CUPC_SYNC_MOCK__
   }
-  const { createClient } = await import('@supabase/supabase-js')
-  client = createClient(settings.supabaseUrl, settings.supabaseAnonKey, {
-    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
-  })
-  currentConfig = { url: settings.supabaseUrl, key: settings.supabaseAnonKey }
-  return client
+  const cfg = getFirebaseConfig(settings)
+  if (fbCache && fbCache.projectId === cfg.projectId && fbCache.apiKey === cfg.apiKey) {
+    return fbCache
+  }
+  const [appMod, authMod, fsMod] = await Promise.all([
+    import('firebase/app'),
+    import('firebase/auth'),
+    import('firebase/firestore')
+  ])
+  const app = appMod.getApps().length ? appMod.getApp() : appMod.initializeApp(cfg)
+  const auth = authMod.getAuth(app)
+  const db = fsMod.getFirestore(app)
+  fbCache = {
+    projectId: cfg.projectId,
+    apiKey: cfg.apiKey,
+    app,
+    auth,
+    db,
+    authMod,
+    fsMod
+  }
+  return fbCache
 }
 
-export async function getSession(settings) {
-  const sb = await getClient(settings)
-  if (!sb) return null
-  const { data } = await sb.auth.getSession()
-  return data.session || null
+function toSession(user) {
+  if (!user) return null
+  return {
+    user: {
+      id: user.uid,
+      email: user.email || '',
+      is_anonymous: !!user.isAnonymous
+    }
+  }
 }
-
-
-let joinInFlight = null
-let createInFlight = null
-let authWatch = null
 
 export function isAuthCallbackUrl(url = (typeof location !== 'undefined' ? location.href : '')) {
   try {
     const u = new URL(url, 'https://example.invalid')
     const blob = `${u.hash || ''}?${u.search || ''}`
-    return /access_token=|refresh_token=|type=magiclink|type=signup|error_description=/.test(blob) || u.searchParams.has('code')
+    return /access_token=|refresh_token=|type=magiclink|type=signup|error_description=|oobCode=|mode=signIn/.test(blob) || u.searchParams.has('code')
   } catch {
     return false
   }
 }
 
 export function formatSyncError(err) {
+  const code = String(err?.code || '').toLowerCase()
   const msg = String(err?.message || err?.error_description || err || '')
-  const lower = msg.toLowerCase()
-  if (err?.code === 'not_signed_in' || /not_signed_in|auth session missing|not signed in|jwt expired|invalid jwt|invalid token/.test(lower)) {
+  const lower = `${code} ${msg}`.toLowerCase()
+  if (code === 'not_signed_in' || /not_signed_in|auth session missing|not signed in|unauthenticated|user-token-expired|invalid-user-token|jwt expired|invalid jwt/.test(lower)) {
     return 'needSignIn'
   }
-  if (/anonymous sign-ins? (are )?disabled|signups? not allowed|unable to sign in anonymously|anonymous provider/i.test(lower)) return 'anonSignInOff'
-  if (/permission denied|42501|not authorized|unauthorized|401|403/.test(lower)) return 'needSignIn'
+  if (/operation-not-allowed|admin-restricted-operation|anonymous sign-ins? (are )?disabled|anonymous provider/.test(lower)) {
+    return 'anonSignInOff'
+  }
   if (/unknown join code/.test(lower)) return 'unknownJoinCode'
   if (/unknown editor code/.test(lower)) return 'unknownEditorCode'
   if (/unknown or expired invite|invalid invite/.test(lower)) return 'inviteInvalid'
-  if (/pgrst202|could not find the function|42883|set_team_member_role|create_team_invite|set_team_viewer_build|accept_team_invite|viewers_can_build_services/.test(lower)) return 'schemaUpdateNeeded'
-  if (/only a team admin|cannot remove|cannot be removed|cannot be changed|cannot change your own role|join a team first/.test(lower)) return 'adminOnly'
-  if (/failed to fetch|network|load failed|offline|timeout/.test(lower)) return 'syncNetwork'
+  if (/only a team admin|cannot remove|cannot be removed|cannot be changed|cannot change your own role|join a team first/.test(lower)) {
+    return 'adminOnly'
+  }
+  if (/permission-denied|permission denied|42501|not authorized|unauthorized|401|403/.test(lower)) {
+    return 'needSignIn'
+  }
+  if (/unavailable|network-request-failed|failed to fetch|network|load failed|offline|timeout/.test(lower)) {
+    return 'syncNetwork'
+  }
   return 'joinFailed'
 }
 
-export async function ensureSession(settings, { timeoutMs } = {}) {
-  const sb = await getClient(settings)
-  if (!sb) return null
-  const existing = (await sb.auth.getSession()).data.session || null
-  if (existing) return existing
-  const wait = timeoutMs ?? (isAuthCallbackUrl() ? 8000 : 1500)
+export async function getSession(settings) {
+  const fb = await getFirebase(settings)
+  if (!fb) return null
+  if (fb.mock) return fb.getSession()
+  if (fb.auth.currentUser) return toSession(fb.auth.currentUser)
+  return await ensureSession(settings, { timeoutMs: 800 })
+}
+
+export async function ensureSession(settings, { timeoutMs = 1500 } = {}) {
+  const fb = await getFirebase(settings)
+  if (!fb) return null
+  if (fb.mock) return fb.getSession()
+  if (fb.auth.currentUser) return toSession(fb.auth.currentUser)
   return await new Promise((resolve) => {
     let done = false
-    const finish = (session) => {
+    const finish = (user) => {
       if (done) return
       done = true
       clearTimeout(timer)
-      try { sub?.unsubscribe?.() } catch { /* ignore */ }
-      resolve(session || null)
+      try { unsub?.() } catch { /* ignore */ }
+      resolve(toSession(user))
     }
-    const { data } = sb.auth.onAuthStateChange((event, session) => {
-      if (session && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED')) finish(session)
+    const unsub = fb.authMod.onAuthStateChanged(fb.auth, (user) => {
+      finish(user || null)
     })
-    const sub = data?.subscription
-    const timer = setTimeout(async () => {
-      const late = (await sb.auth.getSession()).data.session || null
-      finish(late)
-    }, wait)
+    const timer = setTimeout(() => finish(fb.auth.currentUser || null), timeoutMs)
   })
 }
 
 export function watchAuth(settings, handler) {
   const start = async () => {
-    const sb = await getClient(settings)
-    if (!sb) return () => {}
-    if (authWatch) {
-      try { authWatch.unsubscribe() } catch { /* ignore */ }
-      authWatch = null
+    const fb = await getFirebase(settings)
+    if (!fb) return () => {}
+    if (fb.mock) return fb.watchAuth ? fb.watchAuth(handler) : () => {}
+    if (authWatchUnsub) {
+      try { authWatchUnsub() } catch { /* ignore */ }
+      authWatchUnsub = null
     }
-    const { data } = sb.auth.onAuthStateChange((event, session) => { handler(event, session) })
-    authWatch = data?.subscription || null
-    return () => { try { authWatch?.unsubscribe() } catch { /* ignore */ } }
+    let lastUid = fb.auth.currentUser?.uid || ''
+    authWatchUnsub = fb.authMod.onAuthStateChanged(fb.auth, (user) => {
+      const uid = user?.uid || ''
+      if (uid && uid !== lastUid) {
+        lastUid = uid
+        handler('SIGNED_IN', toSession(user))
+      } else if (!uid && lastUid) {
+        lastUid = ''
+        handler('SIGNED_OUT', null)
+      }
+    })
+    return () => { try { authWatchUnsub?.() } catch { /* ignore */ } }
   }
   return start()
 }
 
-export async function sendMagicLink(settings, email, redirectTo) {
-  const sb = await getClient(settings)
-  if (!sb) throw new Error('Supabase is not configured')
-  const addr = String(email || '').trim()
-  if (!addr) throw new Error('needSignIn')
-  const session = (await sb.auth.getSession()).data.session
-  // Already signed in (including anonymously): attach email so this login can be used on another device.
-  if (session) {
-    const { error } = await sb.auth.updateUser({ email: addr }, { emailRedirectTo: redirectTo })
-    if (error) throw error
-    return { linked: true }
-  }
-  const { error } = await sb.auth.signInWithOtp({
-    email: addr,
-    options: { emailRedirectTo: redirectTo }
-  })
-  if (error) throw error
-  return { linked: false }
-}
-
 export async function signOut(settings) {
-  const sb = await getClient(settings)
-  if (sb) await sb.auth.signOut()
+  const fb = await getFirebase(settings)
+  if (!fb) return
+  if (fb.mock) return fb.signOut?.()
+  await fb.authMod.signOut(fb.auth)
 }
 
-async function readOwnProfile(sb, session) {
-  if (!sb || !session?.user?.id) return null
-  const { data, error } = await sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle()
-  if (error) return null
-  return data || null
-}
-
-function alreadyMemberPayload(profile, session, team = null) {
+function alreadyMemberPayload(memberData, teamId, session, teamData = null) {
+  const role = memberData?.role || 'member'
   return {
     alreadyMember: true,
-    team_id: profile.team_id,
-    role: profile.role || 'member',
-    can_edit: !!(profile.can_edit || profile.role === 'admin'),
-    viewers_can_build_services: team?.viewers_can_build_services ?? true,
-    team_name: team?.name || 'CUPC Mississauga Worship',
+    team_id: teamId,
+    role,
+    can_edit: !!(memberData?.canEdit || role === 'admin'),
+    viewers_can_build_services: teamData?.viewersCanBuildServices ?? true,
+    team_name: teamData?.name || BUILTIN_FIREBASE.teamName || 'CUPC Mississauga Worship',
     session
   }
 }
 
-async function ensureAuthSessionForJoin(sb, settings, displayName) {
-  let session = (await sb.auth.getSession()).data.session || null
-  if (!session && isAuthCallbackUrl()) {
-    session = await ensureSession(settings, { timeoutMs: 8000 })
-  }
-  if (!session) {
-    const { data, error } = await sb.auth.signInAnonymously({
-      options: { data: { display_name: displayName || '' } }
-    })
-    if (error) throw error
-    session = data.session || (await sb.auth.getSession()).data.session || null
-  }
-  if (!session) {
-    const err = new Error('not_signed_in')
-    err.code = 'not_signed_in'
-    throw err
-  }
-  return session
-}
-
-export async function joinTeam(settings, joinCode, displayName, editorCode) {
+export async function joinTeam(settings, joinCode, displayName) {
   if (joinInFlight) return joinInFlight
   joinInFlight = (async () => {
-    const sb = await getClient(settings)
-    if (!sb) throw new Error('Supabase is not configured')
-    const session = await ensureAuthSessionForJoin(sb, settings, displayName)
-    const profile = await readOwnProfile(sb, session)
-    const code = String(joinCode || '').trim()
-    const editor = String(editorCode || '').trim()
-    const currentCode = String(settings?.joinCode || 'CUPC-ALABANZA').trim()
-    const isUpgradeCode = !!code && (code.toUpperCase() !== currentCode.toUpperCase() || code.toUpperCase() === 'CUPC-LEADER')
-    if (profile?.team_id && !editor && !isUpgradeCode) return alreadyMemberPayload(profile, session)
-    if (profile?.team_id && editor) {
-      const { data, error } = await sb.rpc('claim_editor_code', { p_editor_code: editor })
-      if (error) throw error
-      return { ...data, session }
+    const fb = await getFirebase(settings)
+    if (!fb) throw new Error('Firebase is not configured')
+    if (fb.mock) return fb.joinTeam(settings, joinCode, displayName)
+
+    const { auth, db, authMod, fsMod } = fb
+    let user = auth.currentUser
+    if (!user) {
+      const existing = await ensureSession(settings, { timeoutMs: 800 })
+      if (existing) user = auth.currentUser
     }
-    const { data, error } = await sb.rpc('join_team_with_code', {
-      p_code: code,
-      p_display_name: displayName || null,
-      p_editor_code: editor || null
-    })
-    if (error) throw error
-    return { ...data, session }
-  })()
-  try {
-    return await joinInFlight
-  } finally {
-    joinInFlight = null
-  }
-}
-
-export async function acceptTeamInvite(settings, token, displayName) {
-  if (joinInFlight) return joinInFlight
-  joinInFlight = (async () => {
-    const sb = await getClient(settings)
-    if (!sb) throw new Error('Supabase is not configured')
-    const session = await ensureAuthSessionForJoin(sb, settings, displayName)
-    const { data, error } = await sb.rpc('accept_team_invite', {
-      p_token: String(token || '').trim(),
-      p_display_name: displayName || null
-    })
-    if (error) throw error
-    return { ...data, session }
-  })()
-  try {
-    return await joinInFlight
-  } finally {
-    joinInFlight = null
-  }
-}
-
-export async function createTeam(settings, name, joinCode) {
-  if (createInFlight) return createInFlight
-  createInFlight = (async () => {
-    const sb = await getClient(settings)
-    if (!sb) throw new Error('Supabase is not configured')
-    const session = await ensureSession(settings)
-    if (!session) {
+    if (!user) {
+      const cred = await authMod.signInAnonymously(auth)
+      user = cred.user
+    }
+    if (!user) {
       const err = new Error('not_signed_in')
       err.code = 'not_signed_in'
       throw err
     }
-    const profile = await readOwnProfile(sb, session)
-    if (profile?.team_id) return alreadyMemberPayload(profile, session)
-    const { data, error } = await sb.rpc('create_team', {
-      p_name: name || 'CUPC Mississauga Worship',
-      p_code: joinCode
-    })
-    if (error) throw error
-    return data
+
+    const session = toSession(user)
+    const teamId = resolveTeamId(settings)
+    const code = String(joinCode || '').trim()
+    const upperCode = code.toUpperCase()
+    const currentCode = String(settings?.joinCode || BUILTIN_FIREBASE.joinCode || 'CUPC-ALABANZA').trim()
+    const isUpgradeCode = !!upperCode && (upperCode !== currentCode.toUpperCase() || upperCode === 'CUPC-LEADER')
+
+    const memberRef = fsMod.doc(db, 'teams', teamId, 'members', user.uid)
+    const teamRef = fsMod.doc(db, 'teams', teamId)
+    const claimRef = fsMod.doc(db, 'teams', teamId, 'claims', user.uid)
+
+    let existingSnap = null
+    try {
+      existingSnap = await fsMod.getDoc(memberRef)
+    } catch {
+      existingSnap = null
+    }
+
+    if (existingSnap?.exists() && !isUpgradeCode) {
+      let teamData = null
+      try {
+        const ts = await fsMod.getDoc(teamRef)
+        if (ts.exists()) teamData = ts.data()
+      } catch { /* ignore */ }
+      return alreadyMemberPayload(existingSnap.data(), teamId, session, teamData)
+    }
+
+    if (!upperCode) throw new Error('Unknown join code')
+
+    const isAdminAttempt = upperCode === 'CUPC-LEADER'
+    const targetRole = isAdminAttempt ? 'admin' : 'member'
+    const targetCanEdit = isAdminAttempt
+    const now = new Date().toISOString()
+    const cleanName = String(displayName || '').trim()
+
+    const batch = fsMod.writeBatch(db)
+    batch.set(claimRef, { code: upperCode, ts: now })
+
+    if (existingSnap?.exists()) {
+      const prev = existingSnap.data()
+      batch.update(memberRef, {
+        displayName: cleanName || prev.displayName || '',
+        role: targetRole,
+        canEdit: targetCanEdit,
+        loggedIn: true,
+        lastSeenAt: now
+      })
+    } else {
+      batch.set(memberRef, {
+        displayName: cleanName,
+        role: targetRole,
+        canEdit: targetCanEdit,
+        loggedIn: true,
+        lastSeenAt: now,
+        joinedAt: now,
+        protected: false
+      })
+    }
+
+    try {
+      await batch.commit()
+    } catch (e) {
+      const errCode = String(e?.code || '').toLowerCase()
+      if (errCode.includes('permission-denied')) {
+        throw new Error('Unknown join code')
+      }
+      throw e
+    }
+
+    // Remove the temporary claim doc after atomic rules verification.
+    fsMod.deleteDoc(claimRef).catch(() => {})
+
+    let viewersCanBuild = true
+    try {
+      const teamSnap = await fsMod.getDoc(teamRef)
+      if (teamSnap.exists() && teamSnap.data().viewersCanBuildServices != null) {
+        viewersCanBuild = !!teamSnap.data().viewersCanBuildServices
+      }
+    } catch { /* ignore */ }
+
+    return {
+      team_id: teamId,
+      role: targetRole,
+      can_edit: targetCanEdit,
+      viewers_can_build_services: viewersCanBuild,
+      session
+    }
   })()
   try {
-    return await createInFlight
+    return await joinInFlight
   } finally {
-    createInFlight = null
+    joinInFlight = null
   }
-}
-
-
-async function rpcOrThrow(settings, name, args = {}) {
-  const sb = await getClient(settings)
-  if (!sb) throw new Error('Supabase is not configured')
-  const session = await ensureSession(settings, { timeoutMs: 400 })
-  if (!session) {
-    const err = new Error('not_signed_in')
-    err.code = 'not_signed_in'
-    throw err
-  }
-  const { data, error } = await sb.rpc(name, args)
-  if (error) throw error
-  return data
 }
 
 export async function loadAdminState(settings) {
-  return rpcOrThrow(settings, 'team_admin_state')
+  const fb = await getFirebase(settings)
+  if (!fb) throw new Error('Firebase is not configured')
+  if (fb.mock) return fb.loadAdminState(settings)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  const snap = await fsMod.getDoc(fsMod.doc(db, 'teams', teamId))
+  const data = snap.exists() ? snap.data() : {}
+  return {
+    team_id: teamId,
+    name: data.name || BUILTIN_FIREBASE.teamName || 'CUPC Mississauga Worship',
+    join_code: data.joinCode || BUILTIN_FIREBASE.joinCode || 'CUPC-ALABANZA',
+    viewers_can_build_services: data.viewersCanBuildServices ?? true
+  }
 }
 
 export async function listTeamMembers(settings) {
-  const data = await rpcOrThrow(settings, 'list_team_members')
-  return Array.isArray(data) ? data : (data || [])
+  const fb = await getFirebase(settings)
+  if (!fb) return []
+  if (fb.mock) return fb.listTeamMembers(settings)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  const snap = await fsMod.getDocs(fsMod.collection(db, 'teams', teamId, 'members'))
+  const list = snap.docs.map((d) => {
+    const m = d.data() || {}
+    return {
+      id: d.id,
+      display_name: m.displayName || '',
+      role: m.role || 'member',
+      can_edit: !!(m.canEdit || m.role === 'admin'),
+      protected: !!m.protected,
+      logged_in: m.loggedIn !== false,
+      last_seen_at: m.lastSeenAt || m.joinedAt || ''
+    }
+  })
+  list.sort((a, b) => {
+    const r = (b.role === 'admin' ? 1 : 0) - (a.role === 'admin' ? 1 : 0)
+    if (r !== 0) return r
+    return String(a.display_name || a.id).localeCompare(String(b.display_name || b.id))
+  })
+  return list
 }
 
 export async function listTeamProfiles(settings) {
-  const sb = await getClient(settings)
-  if (!sb || !settings?.teamId) return []
-  const { data, error } = await sb
-    .from('profiles')
-    .select('id,display_name,role,can_edit')
-    .eq('team_id', settings.teamId)
-    .order('role', { ascending: false })
-  if (error) throw error
-  return (data || []).map((p) => ({ ...p, protected: false }))
-}
-
-export async function rotateEditorCode(settings) {
-  return rpcOrThrow(settings, 'rotate_editor_code')
-}
-
-export async function rotateJoinCode(settings) {
-  return rpcOrThrow(settings, 'rotate_join_code')
-}
-
-export async function removeTeamMember(settings, userId) {
-  return rpcOrThrow(settings, 'remove_team_member', { p_user_id: userId })
+  return listTeamMembers(settings)
 }
 
 export async function setTeamMemberRole(settings, userId, role) {
-  return rpcOrThrow(settings, 'set_team_member_role', { p_user_id: userId, p_role: role })
+  const fb = await getFirebase(settings)
+  if (!fb) throw new Error('Firebase is not configured')
+  if (fb.mock) return fb.setTeamMemberRole(settings, userId, role)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  const norm = String(role || 'viewer').toLowerCase()
+  const nextRole = norm === 'admin' ? 'admin' : 'member'
+  const nextEdit = norm === 'admin' || norm === 'editor'
+  await fsMod.updateDoc(fsMod.doc(db, 'teams', teamId, 'members', userId), {
+    role: nextRole,
+    canEdit: nextEdit
+  })
+  return { id: userId, role: nextRole, can_edit: nextEdit }
+}
+
+export async function removeTeamMember(settings, userId) {
+  const fb = await getFirebase(settings)
+  if (!fb) throw new Error('Firebase is not configured')
+  if (fb.mock) return fb.removeTeamMember(settings, userId)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  await fsMod.deleteDoc(fsMod.doc(db, 'teams', teamId, 'members', userId))
+  return { removed: userId }
 }
 
 export async function setTeamViewerBuild(settings, enabled) {
-  return rpcOrThrow(settings, 'set_team_viewer_build', { p_enabled: !!enabled })
-}
-
-export async function createTeamInvite(settings, displayName, role = 'viewer') {
-  return rpcOrThrow(settings, 'create_team_invite', {
-    p_display_name: String(displayName || '').trim(),
-    p_role: role || 'viewer'
+  const fb = await getFirebase(settings)
+  if (!fb) throw new Error('Firebase is not configured')
+  if (fb.mock) return fb.setTeamViewerBuild(settings, enabled)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  const val = !!enabled
+  await fsMod.updateDoc(fsMod.doc(db, 'teams', teamId), {
+    viewersCanBuildServices: val,
+    updatedAt: new Date().toISOString()
   })
-}
-
-export async function listTeamInvites(settings) {
-  const data = await rpcOrThrow(settings, 'list_team_invites')
-  return Array.isArray(data) ? data : (data || [])
-}
-
-export async function revokeTeamInvite(settings, inviteId) {
-  return rpcOrThrow(settings, 'revoke_team_invite', { p_invite_id: inviteId })
+  return { viewers_can_build_services: val }
 }
 
 export async function pullAll(settings) {
-  const sb = await getClient(settings)
-  if (!sb) return null
+  const fb = await getFirebase(settings)
+  if (!fb) return null
+  if (fb.mock) return fb.pullAll(settings)
   const session = await getSession(settings)
   if (!session) return { needsAuth: true }
 
-  sb.rpc('touch_last_seen').then(() => {}, () => {})
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  const uid = session.user.id
 
-  const [songs, services, profile, members, scheduleMeta, team] = await Promise.all([
-    sb.from('songs').select('*').order('updated_at', { ascending: false }),
-    sb.from('services').select('*').order('updated_at', { ascending: false }),
-    sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle(),
-    sb.from('members').select('*').order('name'),
-    sb.from('schedule_meta').select('*'),
-    sb.from('teams').select('id,name,viewers_can_build_services').maybeSingle()
+  const memberRef = fsMod.doc(db, 'teams', teamId, 'members', uid)
+  const memberSnap = await fsMod.getDoc(memberRef)
+  if (!memberSnap.exists()) {
+    return { songs: [], services: [], members: [], scheduleMeta: {}, profile: null, team: null, session }
+  }
+
+  const m = memberSnap.data() || {}
+  const profile = {
+    id: uid,
+    team_id: teamId,
+    display_name: m.displayName || '',
+    role: m.role || 'member',
+    can_edit: !!(m.canEdit || m.role === 'admin')
+  }
+
+  // Heartbeat lastSeenAt in background
+  fsMod.updateDoc(memberRef, { lastSeenAt: new Date().toISOString(), loggedIn: true }).catch(() => {})
+
+  const [teamSnap, songsSnap, servicesSnap, rosterSnap, metaSnap] = await Promise.all([
+    fsMod.getDoc(fsMod.doc(db, 'teams', teamId)),
+    fsMod.getDocs(fsMod.collection(db, 'teams', teamId, 'songs')),
+    fsMod.getDocs(fsMod.collection(db, 'teams', teamId, 'services')),
+    fsMod.getDocs(fsMod.collection(db, 'teams', teamId, 'roster')),
+    fsMod.getDocs(fsMod.collection(db, 'teams', teamId, 'scheduleMeta'))
   ])
-  if (songs.error) throw songs.error
-  if (services.error) throw services.error
-  const membersList = members.error ? [] : (members.data || []).map((r) => ({ id: r.id, name: r.name, teamId: r.team_id }))
-  const meta = {}
-  if (!scheduleMeta.error) {
-    for (const r of scheduleMeta.data || []) {
-      meta[r.month] = { practiceNotes: r.practice_notes || '', banner: r.banner || '' }
-    }
+
+  const teamData = teamSnap.exists() ? teamSnap.data() : {}
+  const team = {
+    id: teamId,
+    name: teamData.name || BUILTIN_FIREBASE.teamName || 'CUPC Mississauga Worship',
+    viewers_can_build_services: teamData.viewersCanBuildServices ?? true
   }
-  return {
-    songs: (songs.data || []).map(fromRemoteSong),
-    services: (services.data || []).map(fromRemoteService),
-    members: membersList,
-    scheduleMeta: meta,
-    profile: profile.data || null,
-    team: team.error ? null : (team.data || null),
-    session
+
+  const songs = songsSnap.docs.map((d) => fromRemoteSong(d.id, d.data(), teamId))
+  const services = servicesSnap.docs.map((d) => fromRemoteService(d.id, d.data(), teamId))
+  const members = rosterSnap.docs.map((d) => ({ id: d.id, name: d.data()?.name || '', teamId })).filter((r) => r.name)
+  const scheduleMeta = {}
+  for (const d of metaSnap.docs) {
+    const r = d.data() || {}
+    scheduleMeta[r.month || d.id] = { practiceNotes: r.practiceNotes || '', banner: r.banner || '' }
   }
+
+  return { songs, services, members, scheduleMeta, profile, team, session }
 }
 
 export async function pushSong(settings, song) {
-  const sb = await getClient(settings)
-  if (!sb) return
-  const { error } = await sb.from('songs').upsert(toRemoteSong(song, settings))
-  if (error) throw error
+  const fb = await getFirebase(settings)
+  if (!fb) return
+  if (fb.mock) return fb.pushSong?.(settings, song)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  await fsMod.setDoc(fsMod.doc(db, 'teams', teamId, 'songs', song.id), toRemoteSong(song))
 }
 
 export async function pushService(settings, service) {
-  const sb = await getClient(settings)
-  if (!sb) return
-  const { error } = await sb.from('services').upsert(toRemoteService(service, settings))
-  if (error) throw error
+  const fb = await getFirebase(settings)
+  if (!fb) return
+  if (fb.mock) return fb.pushService?.(settings, service)
+  const { auth, db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  const uid = auth.currentUser?.uid || settings?.userId || ''
+  const payload = toRemoteService(service, uid)
+  await fsMod.setDoc(fsMod.doc(db, 'teams', teamId, 'services', service.id), payload)
 }
 
 export async function removeSongRemote(settings, id) {
-  const sb = await getClient(settings)
-  if (!sb) return
-  const { error } = await sb.from('songs').delete().eq('id', id)
-  if (error) throw error
+  const fb = await getFirebase(settings)
+  if (!fb) return
+  if (fb.mock) return fb.removeSongRemote?.(settings, id)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  await fsMod.deleteDoc(fsMod.doc(db, 'teams', teamId, 'songs', id))
 }
 
 export async function removeServiceRemote(settings, id) {
-  const sb = await getClient(settings)
-  if (!sb) return
-  const { error } = await sb.from('services').delete().eq('id', id)
-  if (error) throw error
+  const fb = await getFirebase(settings)
+  if (!fb) return
+  if (fb.mock) return fb.removeServiceRemote?.(settings, id)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  await fsMod.deleteDoc(fsMod.doc(db, 'teams', teamId, 'services', id))
 }
 
-function toRemoteSong(song, settings) {
+export async function pushMember(settings, member) {
+  const fb = await getFirebase(settings)
+  if (!fb) return
+  if (fb.mock) return fb.pushMember?.(settings, member)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  await fsMod.setDoc(fsMod.doc(db, 'teams', teamId, 'roster', member.id), {
+    id: member.id,
+    name: member.name || ''
+  })
+}
+
+export async function pushScheduleMeta(settings, month, meta) {
+  const fb = await getFirebase(settings)
+  if (!fb) return
+  if (fb.mock) return fb.pushScheduleMeta?.(settings, month, meta)
+  const { db, fsMod } = fb
+  const teamId = resolveTeamId(settings)
+  await fsMod.setDoc(fsMod.doc(db, 'teams', teamId, 'scheduleMeta', month), {
+    month,
+    practiceNotes: meta?.practiceNotes || '',
+    banner: meta?.banner || '',
+    updatedAt: new Date().toISOString()
+  })
+}
+
+function toRemoteSong(song) {
   return {
     id: song.id,
-    team_id: settings.teamId || song.teamId || null,
-    title: song.title,
+    title: song.title || '',
     artist: song.artist || '',
-    original_key: song.originalKey || '',
+    originalKey: song.originalKey || '',
     bpm: song.bpm || '',
     notes: song.notes || '',
     sections: song.sections || [],
-    updated_at: song.updatedAt || new Date().toISOString()
+    createdAt: song.createdAt || new Date().toISOString(),
+    updatedAt: song.updatedAt || new Date().toISOString()
   }
 }
 
-function fromRemoteSong(row) {
+function fromRemoteSong(id, row = {}, teamId = '') {
   return {
-    id: row.id,
-    teamId: row.team_id,
-    title: row.title,
+    id: row.id || id,
+    teamId,
+    title: row.title || '',
     artist: row.artist || '',
-    originalKey: row.original_key || '',
+    originalKey: row.originalKey || '',
     bpm: row.bpm || '',
     notes: row.notes || '',
     sections: row.sections || [],
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
+    createdAt: row.createdAt || '',
+    updatedAt: row.updatedAt || ''
   }
 }
 
-function toRemoteService(service, settings) {
+function toRemoteService(service, fallbackUid = '') {
   return {
     id: service.id,
-    team_id: settings.teamId || service.teamId || null,
-    name: service.name,
-    date: service.date || null,
+    name: service.name || '',
+    date: service.date || '',
     type: service.type || 'sunday',
     leader: service.leader || '',
     voices: service.voices || [],
     instruments: service.instruments || [],
     ujier: service.ujier || '',
     subtitle: service.subtitle || '',
-    schedule_pin: service.schedulePin || '',
+    schedulePin: service.schedulePin || '',
     notes: service.notes || '',
     items: service.items || [],
-    updated_at: service.updatedAt || new Date().toISOString()
+    createdBy: service.createdBy != null ? String(service.createdBy) : String(fallbackUid || ''),
+    createdAt: service.createdAt || new Date().toISOString(),
+    updatedAt: service.updatedAt || new Date().toISOString()
   }
 }
 
-function fromRemoteService(row) {
+function fromRemoteService(id, row = {}, teamId = '') {
   return {
-    id: row.id,
-    teamId: row.team_id,
-    name: row.name,
-    date: row.date,
-    type: row.type,
+    id: row.id || id,
+    teamId,
+    name: row.name || '',
+    date: row.date || '',
+    type: row.type || 'sunday',
     leader: row.leader || '',
     voices: row.voices || [],
     instruments: row.instruments || [],
     ujier: row.ujier || '',
     subtitle: row.subtitle || '',
-    schedulePin: row.schedule_pin || '',
+    schedulePin: row.schedulePin || '',
     notes: row.notes || '',
     items: row.items || [],
-    createdBy: row.created_by || '',
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
+    createdBy: row.createdBy || '',
+    createdAt: row.createdAt || '',
+    updatedAt: row.updatedAt || ''
   }
-}
-
-export async function pushMember(settings, member) {
-  const sb = await getClient(settings)
-  if (!sb) return
-  const { error } = await sb.from('members').upsert({
-    id: member.id,
-    team_id: settings.teamId || member.teamId || null,
-    name: member.name
-  })
-  if (error) throw error
-}
-
-export async function pushScheduleMeta(settings, month, meta) {
-  const sb = await getClient(settings)
-  if (!sb) return
-  const id = `${settings.teamId || 'team'}-${month}`
-  const { error } = await sb.from('schedule_meta').upsert({
-    id,
-    team_id: settings.teamId || null,
-    month,
-    practice_notes: meta.practiceNotes || '',
-    banner: meta.banner || '',
-    updated_at: new Date().toISOString()
-  })
-  if (error) throw error
 }
