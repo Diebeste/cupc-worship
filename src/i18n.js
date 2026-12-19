@@ -279,7 +279,22 @@ export const STRINGS = {
     loginInstructions: 'Enter your email below, choose Send login link, then open the email link on this device to sign in.',
     linkAccountHint: 'This device is signed in without an email. Enter your email and send a login link to connect this account for future sign-ins.',
     teamMembersHelp: 'Your team members and their roles. Admins can change roles and invite new members.',
-    adminOnlyRoleHelp: 'Only team admins can change roles or invite people. Ask a current admin to grant you the admin role.'
+    adminOnlyRoleHelp: 'Only team admins can change roles or invite people. Ask a current admin to grant you the admin role.',
+    teamView: 'Team view',
+    loggedIn: 'Logged in',
+    notLoggedIn: 'Not logged in',
+    accessCode: 'Login code',
+    accessCodePlaceholder: 'CUPC-ALABANZA or CUPC-Leader',
+    accessCodeHint: 'Use CUPC-ALABANZA to join, or CUPC-Leader for Admin.',
+    signIn: 'Sign in',
+    shareLink: 'Share link',
+    copyLink: 'Copy link',
+    currentMembers: 'Current members',
+    adminLoginBtn: 'Admin code',
+    moreSettings: 'Login, sync & backup',
+    preferences: 'Preferences',
+    activeNow: 'Active',
+    switchCode: 'Switch / Admin login'
   },
   es: {
     appName: 'CUPC Alabanza',
@@ -561,7 +576,22 @@ export const STRINGS = {
     loginInstructions: 'Escribe tu correo, elige Enviar enlace de acceso y abre el enlace del correo en este dispositivo para iniciar sesión.',
     linkAccountHint: 'Este dispositivo tiene una sesión sin correo. Escribe tu correo y envía un enlace para vincular esta cuenta y poder volver a iniciar sesión.',
     teamMembersHelp: 'Miembros del equipo y sus roles. Los administradores pueden cambiar roles e invitar a otras personas.',
-    adminOnlyRoleHelp: 'Solo los administradores del equipo pueden cambiar roles o invitar. Pide a un administrador que te asigne ese rol.'
+    adminOnlyRoleHelp: 'Solo los administradores del equipo pueden cambiar roles o invitar. Pide a un administrador que te asigne ese rol.',
+    teamView: 'Vista del equipo',
+    loggedIn: 'Conectado',
+    notLoggedIn: 'Sin iniciar sesión',
+    accessCode: 'Código de acceso',
+    accessCodePlaceholder: 'CUPC-ALABANZA o CUPC-Leader',
+    accessCodeHint: 'Usa CUPC-ALABANZA para entrar, o CUPC-Leader para Admin.',
+    signIn: 'Entrar',
+    shareLink: 'Enlace para compartir',
+    copyLink: 'Copiar enlace',
+    currentMembers: 'Miembros actuales',
+    adminLoginBtn: 'Código admin',
+    moreSettings: 'Acceso, sync y respaldo',
+    preferences: 'Preferencias',
+    activeNow: 'Activo',
+    switchCode: 'Cambiar / acceso Admin'
   }
 }
 

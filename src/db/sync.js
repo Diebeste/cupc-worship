@@ -175,15 +175,18 @@ export async function joinTeam(settings, joinCode, displayName, editorCode) {
     if (!sb) throw new Error('Supabase is not configured')
     const session = await ensureAuthSessionForJoin(sb, settings, displayName)
     const profile = await readOwnProfile(sb, session)
+    const code = String(joinCode || '').trim()
     const editor = String(editorCode || '').trim()
-    if (profile?.team_id && !editor) return alreadyMemberPayload(profile, session)
+    const currentCode = String(settings?.joinCode || 'CUPC-ALABANZA').trim()
+    const isUpgradeCode = !!code && (code.toUpperCase() !== currentCode.toUpperCase() || code.toUpperCase() === 'CUPC-LEADER')
+    if (profile?.team_id && !editor && !isUpgradeCode) return alreadyMemberPayload(profile, session)
     if (profile?.team_id && editor) {
       const { data, error } = await sb.rpc('claim_editor_code', { p_editor_code: editor })
       if (error) throw error
       return { ...data, session }
     }
     const { data, error } = await sb.rpc('join_team_with_code', {
-      p_code: String(joinCode || '').trim(),
+      p_code: code,
       p_display_name: displayName || null,
       p_editor_code: editor || null
     })
@@ -321,6 +324,8 @@ export async function pullAll(settings) {
   if (!sb) return null
   const session = await getSession(settings)
   if (!session) return { needsAuth: true }
+
+  sb.rpc('touch_last_seen').then(() => {}, () => {})
 
   const [songs, services, profile, members, scheduleMeta, team] = await Promise.all([
     sb.from('songs').select('*').order('updated_at', { ascending: false }),

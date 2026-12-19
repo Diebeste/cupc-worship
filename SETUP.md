@@ -128,6 +128,6 @@ Local demo mode (no Supabase keys / not joined to a team) treats everyone on tha
 The official schema file is the source of truth: [`supabase/schema.sql`](supabase/schema.sql).
 
 
-## Schema updates (v2–v6 — roles, invites, and service builder)
+## Schema updates (v2–v7 — roles, `CUPC-Leader` login, and service builder)
 
-If you already ran an earlier `schema.sql`, paste and run the latest `supabase/schema.sql` again in the Supabase SQL Editor. All migration sections at the bottom (`v2` through `v6`) are safe to re-run: `v6` adds in-app admin role assignment (`set_team_member_role`), pre-assigned invite links (`team_invites`), and lets view-only members build/edit services while keeping the shared song library and team settings read-only.
+If you already ran an earlier `schema.sql`, paste and run the latest `supabase/schema.sql` again in the Supabase SQL Editor. All migration sections at the bottom (`v2` through `v7`) are safe to re-run: `v6` adds in-app admin role assignment (`set_team_member_role`) and viewer service building, and `v7` adds the simple `CUPC-Leader` admin login code and member login status for the Admin Team View.

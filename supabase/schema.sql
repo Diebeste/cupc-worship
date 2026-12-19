@@ -1299,3 +1299,234 @@ grant execute on function public.create_team_invite(text, text) to authenticated
 grant execute on function public.list_team_invites() to authenticated;
 grant execute on function public.revoke_team_invite(uuid) to authenticated;
 grant execute on function public.accept_team_invite(text, text) to authenticated;
+
+
+-- ---------------------------------------------------------------------------
+-- v7 (safe to re-run): simple Admin login code (CUPC-Leader) and member
+-- login/activity visibility for the Admin Team View.
+-- ---------------------------------------------------------------------------
+
+alter table public.teams add column if not exists admin_code_hash text;
+update public.teams
+   set admin_code_hash = crypt('CUPC-LEADER', gen_salt('bf'))
+ where admin_code_hash is null or admin_code_hash = '';
+
+alter table public.profiles add column if not exists last_seen_at timestamptz;
+
+create or replace function public.join_team_with_code(
+  p_code text,
+  p_display_name text default null,
+  p_editor_code text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  r text;
+  edit boolean;
+  admin_ok boolean := false;
+  editor_ok boolean := false;
+  stored_editor_hash text;
+  stored_admin_hash text;
+  vbuild boolean := true;
+  norm_code text := upper(trim(coalesce(p_code, '')));
+  norm_extra text := upper(trim(coalesce(p_editor_code, '')));
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+
+  -- 1. Direct Admin login code (e.g. CUPC-Leader)
+  if norm_code <> '' then
+    select id, viewers_can_build_services
+      into tid, vbuild
+      from public.teams
+     where admin_code_hash is not null
+       and admin_code_hash <> ''
+       and admin_code_hash = crypt(norm_code, admin_code_hash)
+     limit 1;
+    if tid is not null then
+      admin_ok := true;
+      editor_ok := true;
+    end if;
+  end if;
+
+  -- 2. Standard team join code (e.g. CUPC-ALABANZA)
+  if tid is null and norm_code <> '' then
+    select id, editor_code_hash, admin_code_hash, viewers_can_build_services
+      into tid, stored_editor_hash, stored_admin_hash, vbuild
+      from public.teams
+     where join_code = norm_code
+     limit 1;
+
+    if tid is not null and norm_extra <> '' then
+      if stored_admin_hash is not null and stored_admin_hash <> ''
+         and stored_admin_hash = crypt(norm_extra, stored_admin_hash) then
+        admin_ok := true;
+        editor_ok := true;
+      elsif stored_editor_hash is not null and stored_editor_hash <> ''
+         and stored_editor_hash = crypt(norm_extra, stored_editor_hash) then
+        editor_ok := true;
+      else
+        raise exception 'Unknown editor code';
+      end if;
+    end if;
+  end if;
+
+  -- 3. Direct Editor code (e.g. CUPC-ED-...)
+  if tid is null and norm_code <> '' then
+    select id, viewers_can_build_services
+      into tid, vbuild
+      from public.teams
+     where editor_code_hash is not null
+       and editor_code_hash <> ''
+       and editor_code_hash = crypt(norm_code, editor_code_hash)
+     limit 1;
+    if tid is not null then
+      editor_ok := true;
+    end if;
+  end if;
+
+  if tid is null then
+    raise exception 'Unknown join code';
+  end if;
+
+  perform set_config('cupc.role_rpc', '1', true);
+  insert into public.profiles (id, team_id, display_name, role, can_edit, last_seen_at)
+  values (
+    auth.uid(),
+    tid,
+    nullif(trim(coalesce(p_display_name, '')), ''),
+    case when admin_ok then 'admin' else 'member' end,
+    (admin_ok or editor_ok),
+    now()
+  )
+  on conflict (id) do update
+    set team_id = excluded.team_id,
+        display_name = coalesce(excluded.display_name, public.profiles.display_name),
+        last_seen_at = now(),
+        role = case
+          when public.is_protected_admin(public.profiles.id) then 'admin'
+          when public.profiles.role = 'admin' or admin_ok then 'admin'
+          else 'member'
+        end,
+        can_edit = case
+          when public.is_protected_admin(public.profiles.id) then true
+          when public.profiles.role = 'admin' or admin_ok or editor_ok then true
+          else public.profiles.can_edit
+        end;
+
+  if public.is_protected_admin(auth.uid()) then
+    update public.profiles
+       set role = 'admin', can_edit = true, team_id = tid, last_seen_at = now()
+     where id = auth.uid();
+  end if;
+
+  select role, can_edit into r, edit from public.profiles where id = auth.uid();
+  return jsonb_build_object(
+    'team_id', tid,
+    'role', r,
+    'can_edit', edit,
+    'viewers_can_build_services', coalesce(vbuild, true)
+  );
+end;
+$$;
+
+create or replace function public.claim_editor_code(p_editor_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+  stored_hash text;
+  stored_admin text;
+  norm text := upper(trim(coalesce(p_editor_code, '')));
+  admin_ok boolean := false;
+  r text;
+  edit boolean;
+  vbuild boolean := true;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  select team_id into tid from public.profiles where id = auth.uid();
+  if tid is null then
+    raise exception 'Join a team first';
+  end if;
+  select editor_code_hash, admin_code_hash, viewers_can_build_services
+    into stored_hash, stored_admin, vbuild
+    from public.teams where id = tid;
+
+  if stored_admin is not null and stored_admin <> '' and stored_admin = crypt(norm, stored_admin) then
+    admin_ok := true;
+  elsif stored_hash is null or stored_hash = '' or stored_hash <> crypt(norm, stored_hash) then
+    raise exception 'Unknown editor code';
+  end if;
+
+  perform set_config('cupc.role_rpc', '1', true);
+  update public.profiles
+     set can_edit = true,
+         last_seen_at = now(),
+         role = case when public.is_protected_admin(id) or role = 'admin' or admin_ok then 'admin' else role end
+   where id = auth.uid();
+  select role, can_edit into r, edit from public.profiles where id = auth.uid();
+  return jsonb_build_object('team_id', tid, 'role', r, 'can_edit', edit, 'viewers_can_build_services', coalesce(vbuild, true));
+end;
+$$;
+
+create or replace function public.touch_last_seen()
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is null then
+    return;
+  end if;
+  update public.profiles
+     set last_seen_at = now()
+   where id = auth.uid();
+end;
+$$;
+
+create or replace function public.list_team_members()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  tid uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  tid := public.my_team_id();
+  if tid is null or not public.is_team_admin(tid) then
+    raise exception 'Only a team admin can list members';
+  end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+      'id', p.id,
+      'display_name', p.display_name,
+      'role', p.role,
+      'can_edit', p.can_edit,
+      'protected', public.is_protected_admin(p.id),
+      'logged_in', (u.last_sign_in_at is not null or p.last_seen_at is not null),
+      'last_seen_at', coalesce(p.last_seen_at, u.last_sign_in_at, p.created_at)
+    ) order by p.role desc, p.display_name)
+    from public.profiles p
+    left join auth.users u on u.id = p.id
+    where p.team_id = tid
+  ), '[]'::jsonb);
+end;
+$$;
+
+revoke all on function public.touch_last_seen() from public, anon;
+grant execute on function public.touch_last_seen() to authenticated;

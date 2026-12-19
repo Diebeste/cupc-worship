@@ -135,11 +135,10 @@ async function openTeamSync(page) {
 test('join without a session signs in anonymously then joins once', async ({ page }) => {
   const calls = await mockSupabase(page, { session: null, profile: null, delayJoinMs: 400 })
   await waitReady(page)
-  await openTeamSync(page)
-  await page.getByPlaceholder('Your name').or(page.getByPlaceholder('Tu nombre')).fill('Kathy')
+  await page.locator('[data-field="settings-name"]').fill('Kathy')
   const joinBtn = page.getByRole('button', { name: /^Join team$|^Unirse$/ })
   await joinBtn.click()
-  await joinBtn.click() // double tap must not fire a second RPC
+  await joinBtn.click({ timeout: 200 }).catch(() => {}) // double tap must not fire a second RPC
   await expect(page.getByText("You're in CUPC Mississauga Worship (member)").or(page.getByText(/Estás en CUPC Mississauga Worship/))).toBeVisible({ timeout: 15_000 })
   expect(calls.signup).toBe(1)
   expect(calls.join).toBe(1)
@@ -190,40 +189,42 @@ test('permission-denied style errors show a friendly toast, not raw Postgres', a
     return route.fulfill({ status: 200, json: {}, headers: cors() })
   })
   await waitReady(page)
-  await openTeamSync(page)
   await page.getByRole('button', { name: /^Join team$|^Unirse$/ }).click()
   await expect(page.locator('.toast')).toBeVisible()
   await expect(page.locator('.toast')).toHaveText(FRIENDLY)
   await expect(page.getByText('permission denied for function')).toHaveCount(0)
 })
 
-test('admin can assign member roles, toggle viewer service building, and create view-only invites', async ({ page }) => {
+test('admin can log in with CUPC-Leader, see team-view, copy link, assign roles, and toggle viewer service building', async ({ page }) => {
   const session = makeSession()
-  const profile = { id: USER_ID, team_id: TEAM_ID, role: 'admin', can_edit: true, display_name: 'Brandon' }
+  let currentProfile = null
   const members = [
-    { id: USER_ID, display_name: 'Brandon', role: 'admin', can_edit: true, protected: true },
-    { id: '22222222-2222-2222-2222-222222222222', display_name: 'Kathy', role: 'member', can_edit: false, protected: false }
+    { id: USER_ID, display_name: 'Brandon', role: 'admin', can_edit: true, protected: true, logged_in: true, last_seen_at: new Date().toISOString() },
+    { id: '22222222-2222-2222-2222-222222222222', display_name: 'Kathy', role: 'member', can_edit: false, protected: false, logged_in: true, last_seen_at: new Date().toISOString() }
   ]
-  const invites = []
   let viewersCanBuild = true
-
-  await page.addInitScript((sess) => {
-    localStorage.setItem('sb-jpiwwwzozivkdgajiltm-auth-token', JSON.stringify(sess))
-  }, session)
 
   await page.route(SUPA, async (route) => {
     const req = route.request()
     const url = req.url()
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors() })
+    if (url.includes('/auth/v1/signup') && req.method() === 'POST') {
+      return route.fulfill({ status: 200, json: session, headers: cors() })
+    }
     if (url.includes('/auth/v1/user')) return route.fulfill({ status: 200, json: session.user, headers: cors() })
     if (url.includes('/auth/v1/token')) return route.fulfill({ status: 200, json: session, headers: cors() })
-    if (url.includes('/rest/v1/profiles')) return route.fulfill({ status: 200, json: [profile], headers: cors() })
+    if (url.includes('/rest/v1/profiles')) return route.fulfill({ status: 200, json: currentProfile ? [currentProfile] : [], headers: cors() })
     if (url.includes('/rest/v1/teams')) return route.fulfill({ status: 200, json: [{ id: TEAM_ID, name: 'CUPC Mississauga Worship', viewers_can_build_services: viewersCanBuild }], headers: cors() })
+    if (url.includes('/rest/v1/rpc/join_team_with_code')) {
+      const body = req.postDataJSON()
+      const isLeader = String(body.p_code || '').trim().toUpperCase() === 'CUPC-LEADER'
+      currentProfile = { id: USER_ID, team_id: TEAM_ID, role: isLeader ? 'admin' : 'member', can_edit: isLeader, display_name: body.p_display_name || 'Brandon' }
+      return route.fulfill({ status: 200, json: { team_id: TEAM_ID, role: currentProfile.role, can_edit: currentProfile.can_edit, viewers_can_build_services: viewersCanBuild }, headers: cors() })
+    }
     if (url.includes('/rest/v1/rpc/team_admin_state')) {
       return route.fulfill({ status: 200, json: { team_id: TEAM_ID, name: 'CUPC Mississauga Worship', join_code: 'CUPC-ALABANZA', has_editor_code: true, viewers_can_build_services: viewersCanBuild }, headers: cors() })
     }
     if (url.includes('/rest/v1/rpc/list_team_members')) return route.fulfill({ status: 200, json: members, headers: cors() })
-    if (url.includes('/rest/v1/rpc/list_team_invites')) return route.fulfill({ status: 200, json: invites, headers: cors() })
     if (url.includes('/rest/v1/rpc/set_team_member_role')) {
       const body = req.postDataJSON()
       const m = members.find((x) => x.id === body.p_user_id)
@@ -238,27 +239,25 @@ test('admin can assign member roles, toggle viewer service building, and create 
       viewersCanBuild = !!body.p_enabled
       return route.fulfill({ status: 200, json: { viewers_can_build_services: viewersCanBuild }, headers: cors() })
     }
-    if (url.includes('/rest/v1/rpc/create_team_invite')) {
-      const body = req.postDataJSON()
-      const inv = { id: 'inv-1', token: 'CUPC-INV-TEST1234', display_name: body.p_display_name || '', role: body.p_role || 'viewer', created_at: new Date().toISOString() }
-      invites.unshift(inv)
-      return route.fulfill({ status: 200, json: inv, headers: cors() })
-    }
     if (/\/rest\/v1\//.test(url)) return route.fulfill({ status: 200, json: [], headers: cors() })
     return route.fulfill({ status: 200, json: {}, headers: cors() })
   })
 
   await waitReady(page)
+  await page.locator('[data-field="settings-name"]').fill('Brandon')
+  await page.locator('[data-field="settings-join"]').fill('CUPC-Leader')
+  await page.getByRole('button', { name: /^Join team$|^Unirse$/ }).click()
+
+  await expect(page.locator('.status-pill.is-on')).toContainText('Logged in', { timeout: 15_000 })
+  await expect(page.locator('.profile-role-chip')).toHaveText('Admin')
+  await expect(page.locator('[data-field="share-team-link"]')).toHaveValue(/#\/settings\?join=CUPC-ALABANZA$/)
+  await expect(page.locator('[data-field="copy-team-link"]')).toBeVisible()
+
   const roleSelect = page.locator('[data-field="member-role-select"]').first()
   await expect(roleSelect).toHaveValue('viewer', { timeout: 15_000 })
   await roleSelect.selectOption('editor')
   await expect(page.locator('.toast')).toContainText('Role updated')
   await expect(roleSelect).toHaveValue('editor')
-
-  await page.locator('[data-field="invite-name"]').fill('Sarah')
-  await expect(page.locator('[data-field="invite-role"]')).toHaveValue('viewer')
-  await page.locator('[data-field="create-invite"]').click()
-  await expect(page.locator('.invite-url')).toContainText('invite=CUPC-INV-TEST1234')
 
   const toggle = page.locator('[data-field="allow-viewers-build"]')
   await expect(toggle).toBeChecked()

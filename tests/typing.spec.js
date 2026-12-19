@@ -22,7 +22,6 @@ const FIELDS = [
   { hash: '#/schedule?month=2026-11', sel: '[data-field="sched-banner"]' },
   { hash: '#/settings', sel: '[data-field="settings-name"]', openSync: true },
   { hash: '#/settings', sel: '[data-field="settings-join"]', openSync: true },
-  { hash: '#/settings', sel: '[data-field="settings-editor"]', openSync: true },
   { hash: '#/settings', sel: '[data-field="settings-email"]', openSync: true },
   { hash: '#/settings', sel: '[data-field="settings-url"]', openSync: true, openAdvanced: true },
   { hash: '#/import', sel: '[data-field="import-paste"]' }
@@ -68,7 +67,7 @@ async function typeAllMajorFields(page) {
 test('types a multi-word string into each major field without losing focus', async ({ page }) => {
   await waitReady(page)
   await page.goto('./#/settings')
-  await expect(page.locator('.build-stamp')).toContainText('cupc-worship-v17')
+  await expect(page.locator('.build-stamp')).toContainText('cupc-worship-v18')
   await typeAllMajorFields(page)
 })
 
